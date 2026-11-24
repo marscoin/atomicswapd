@@ -48,7 +48,7 @@ def test_public_offer_and_quote():
 
 def test_defaults_are_watch_mode():
     cfg = config.load(env={})
-    assert cfg.mode == 'watch' and len(cfg.servers) == 3
+    assert cfg.mode == 'watch' and len(cfg.servers) == 2
 
 
 def test_live_needs_a_payout_address():

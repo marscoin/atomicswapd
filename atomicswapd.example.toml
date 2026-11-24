@@ -15,6 +15,11 @@ public_url = ""
 btc_receive_address = ""
 fee_percent = 5.0             # minimum spread over the market rate
 num_offers = 3                # tiers sized 1:2:3
+# Your own offer sizes in MARS instead of 1:2:3 tiers, smallest first; repeat
+# a size to offer it twice, e.g. [10, 10, 25, 50, 100, 250, 1000]. Each size
+# must lie between min_offer_mars and max_offer_mars.
+offer_ladder_mars = []
+tier_premium_percent = 4.0    # extra spread on the largest offer; 0 = one price for all
 min_offer_mars = 10
 max_offer_mars = 1000
 daily_limit_mars = 10000
@@ -22,6 +27,7 @@ reserve_percent = 20          # never offered
 inventory_cap_percent = 30    # locked in swaps + on offer, as a share of inventory
 offer_minutes = 15
 refresh_seconds = 300
+refresh_timeout_seconds = 120 # a refresh that takes longer is abandoned and retried
 max_pending_per_taker = 1
 
 # Order-book relays the dashboard watches. The wallet itself uses
@@ -30,9 +36,4 @@ max_pending_per_taker = 1
 host = "electrum.marscoin.org"
 
 [[servers]]
-host = "147.182.177.23"
-tls_verify = false            # self-signed certificate
-
-[[servers]]
-host = "164.90.138.207"
-tls_verify = false
+host = "electrum2.marscoin.org"

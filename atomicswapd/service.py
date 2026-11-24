@@ -3,6 +3,7 @@
 import asyncio
 import collections
 import logging
+import os
 import time
 from typing import Dict, List, Optional
 
@@ -57,6 +58,9 @@ def setup_stage(maker: dict, *, mode: str, payout_set: bool, cap_percent: float)
             return stage('waiting_for_price', 'Wait for a fresh market price.')
         return stage('ready', 'Review "Would post now" on the dashboard, then set '
                      'ATOMICSWAPD_MODE=live.')
+    if maker.get('stalled'):
+        return stage('maker_stalled', 'Offers stopped refreshing. The daemon restarts the '
+                     'maker on its own, and exits for a clean restart if that fails.')
     if not maker.get('offers'):
         return stage('live', 'Live. The first offers are posted at the next refresh '
                      '(every few minutes).')
@@ -86,6 +90,7 @@ class Service:
         # Electrum-Mars swap machinery (only with a wallet)
         self.engine = self.orderbook = self.worker = self.automaker = None
         self.maker_error: Optional[str] = None
+        self.maker_started_at: Optional[float] = None
 
     # ------------------------------------------------------------ events
 
@@ -142,6 +147,7 @@ class Service:
             self.event('maker', f'Maker did not start: {e}')
             return
         if self.cfg.mode == 'live':
+            self.maker_started_at = time.time()
             self.event('maker', 'Maker is live: posting offers')
         else:
             self.event('maker', 'Maker is watching: nothing is posted or locked')
@@ -164,6 +170,54 @@ class Service:
         self.automaker = CappedAutoMaker(self.engine, self.orderbook, self.cfg, self.market)
         if self.cfg.mode == 'live':
             self.automaker.start()
+
+    # ------------------------------------------------------------ watchdog
+
+    @property
+    def stall_seconds(self) -> float:
+        m = self.cfg.maker
+        return 3 * m.refresh_seconds + m.refresh_timeout_seconds
+
+    def maker_stalled(self) -> bool:
+        """Live, but no refresh has finished for three intervals."""
+        if self.cfg.mode != 'live' or not self.automaker:
+            return False
+        last = self.automaker.last_refresh or self.maker_started_at
+        return last is not None and time.time() - last > self.stall_seconds
+
+    def _restart_automaker(self):
+        """Runs on the wallet's loop: replace a stuck Auto-Maker task."""
+        a = self.automaker
+        if a._task:
+            a._task.cancel()
+            a._task = None
+        a.start()
+
+    async def _watch_maker(self, check_seconds: float = 60):
+        """Restart a stalled Auto-Maker; if that does not help, exit.
+
+        On 2026-11-19 the Auto-Maker stopped refreshing while everything else
+        looked healthy, and the book stayed empty for five days. The platform
+        restarts the machine when the process exits.
+        """
+        restarted_at = None
+        while not self.stop.is_set():
+            await asyncio.sleep(check_seconds)
+            if not self.maker_stalled():
+                restarted_at = None
+                continue
+            if restarted_at is None:
+                log.error('maker stalled: no refresh for over %d s; restarting it',
+                          self.stall_seconds)
+                self.event('maker', 'Offers stopped refreshing; restarting the maker')
+                self.node.loop.call_soon_threadsafe(self._restart_automaker)
+                restarted_at = time.time()
+                self.maker_started_at = restarted_at
+            elif time.time() - restarted_at > self.stall_seconds:
+                log.critical('maker still stalled after a restart; exiting so the '
+                             'machine restarts')
+                logging.shutdown()
+                os._exit(1)
 
     def _my_offers(self) -> list:
         """Our posted offers, read from the dashboard thread without
@@ -239,6 +293,9 @@ class Service:
         }
         if self.automaker:
             out['last_refresh'] = self.automaker.last_refresh
+            out['stalled'] = self.maker_stalled()
+            if self.automaker.last_error:
+                out['refresh_error'] = self.automaker.last_error
             m = self.market.market if self.market else None
             fresh = (m and m.mars_btc and m.price_age() is not None
                      and m.price_age() <= self.cfg.max_price_age_seconds)
@@ -451,6 +508,8 @@ class Service:
         await self.start_maker()
         tasks.append(asyncio.create_task(self._poll_book()))
         tasks.append(asyncio.create_task(self._poll_history()))
+        if self.cfg.mode == 'live' and self.node:
+            tasks.append(asyncio.create_task(self._watch_maker()))
         try:
             await self.stop.wait()
         finally:

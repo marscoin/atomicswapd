@@ -115,3 +115,47 @@ def test_plan():
     assert [p.mars_sat for p in plan] == [500 * COIN, 1_000 * COIN, 1_500 * COIN]
     assert [p.spread_percent for p in plan] == [5.0, 7.0, 9.0]
     assert all(p.btc_sat == int(p.mars_sat * p.rate) for p in plan)
+
+
+# ---------------------------------------------------------------- ladder
+
+LADDER = [10, 10, 25, 25, 50, 50, 100, 100, 250, 250, 500, 1000, 2500, 5000]
+
+
+def test_ladder_posts_smallest_first_within_budget():
+    sizes = policy.ladder_sizes(400 * COIN, [100, 10, 250, 25, 50], 10 * COIN, 5_000 * COIN)
+    assert sizes == [10 * COIN, 25 * COIN, 50 * COIN, 100 * COIN]      # 250 no longer fits
+    assert policy.ladder_sizes(150 * COIN, [10, 25], 10 * COIN, 5_000 * COIN) == []  # under 200
+
+
+def test_ladder_repeats_sizes_and_skips_out_of_range():
+    sizes = policy.ladder_sizes(1_000 * COIN, [10, 10, 5, 20_000], 10 * COIN, 5_000 * COIN)
+    assert sizes == [10 * COIN, 10 * COIN]
+
+
+def test_flat_premium_prices_every_offer_alike():
+    assert policy.tier_rate(1.0, 0, 14, 8, premium_percent=0) == pytest.approx(1.08)
+    assert policy.tier_rate(1.0, 13, 14, 8, premium_percent=0) == pytest.approx(1.08)
+    assert policy.tier_rate(1.0, 2, 3, 5) == pytest.approx(1.09)          # default unchanged
+
+
+def test_plan_with_ladder_and_flat_spread():
+    maker = Maker(fee_percent=8, tier_premium_percent=0, offer_ladder_mars=LADDER,
+                  max_offer_mars=5_000, daily_limit_mars=20_000)
+    plan = policy.plan_offers(market_rate=1e-6, inventory_sat=43_000 * COIN, locked_sat=0,
+                              daily_remaining_sat=43_000 * COIN, competing_rates=[], maker=maker)
+    assert [p.mars_sat // COIN for p in plan] == LADDER                  # 9,870 under the 30% cap
+    assert {p.spread_percent for p in plan} == {8.0}
+
+
+def test_ladder_config_is_validated():
+    from atomicswapd.config import Config, ConfigError
+    cfg = Config()
+    cfg.maker.offer_ladder_mars = [10, 5_000]
+    with pytest.raises(ConfigError):
+        cfg.validate()                                                   # 5,000 > max 1,000
+    cfg.maker.max_offer_mars = 5_000
+    cfg.validate()
+    cfg.maker.refresh_timeout_seconds = cfg.maker.refresh_seconds
+    with pytest.raises(ConfigError):
+        cfg.validate()

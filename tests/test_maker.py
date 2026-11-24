@@ -181,3 +181,45 @@ def test_posted_offers_are_not_listed_as_swaps():
     svc.orderbook = SimpleNamespace(_my_offers={})
     shown = [s['id'] for s in svc.maker_status()['swaps']]
     assert sorted(shown) == ['accepted', 'locked']
+
+
+# ---------------------------------------------------------------- pruning and sizing
+
+def test_prune_deletes_only_old_offers_nobody_took(tmp_path, monkeypatch):
+    from electrum_mars.plugins.atomic_swap.swap_engine import SwapDB
+    db = SwapDB(str(tmp_path / 'swaps.db'))
+    for s in (swap('old-untaken', 'expired'), swap('old-taken', 'expired', peer='03bb'),
+              swap('old-funded', 'expired', funded=True), swap('done', 'btc_claimed'),
+              swap('old-taker', 'expired', role='taker')):
+        db.save(s)
+    monkeypatch.setattr(maker.time, 'time', lambda: NOW + 2 * 3600)
+    db.save(swap('new-untaken', 'expired'))              # expired just now
+    engine = FakeEngine()
+    engine.db = db
+    am = maker.CappedAutoMaker(engine, OrderBook(), make_cfg(tmp_path), fresh_market())
+    assert am.prune_expired_offers() == 1
+    assert sorted(s.swap_id for s in db.load_all()) == [
+        'done', 'new-untaken', 'old-funded', 'old-taken', 'old-taker']
+
+
+def test_ladder_and_flat_spread_drive_the_auto_maker(tmp_path):
+    am = maker.CappedAutoMaker(FakeEngine(confirmed=43_000), OrderBook(),
+                               make_cfg(tmp_path, fee_percent=8, tier_premium_percent=0,
+                                        offer_ladder_mars=[10, 25, 5_000], max_offer_mars=5_000),
+                               fresh_market())
+    assert am.calculate_offer_sizes() == [10 * COIN, 25 * COIN, 5_000 * COIN]
+    assert am.calculate_tiered_rate(1.0, 2, 3) == pytest.approx(1.08)
+    assert am.config.num_offers == 3
+
+
+def test_a_hanging_refresh_is_abandoned(tmp_path, monkeypatch):
+    am = maker.CappedAutoMaker(FakeEngine(), OrderBook(), make_cfg(tmp_path), fresh_market())
+    am.cfg.mode = 'live'
+    am.cfg.maker.refresh_timeout_seconds = 0.05
+
+    async def hang(self):
+        await asyncio.sleep(3600)
+    monkeypatch.setattr(AutoMaker, 'create_offers', hang)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(am.create_offers())
+    assert 'abandoned' in am.last_error and am.last_refresh is None

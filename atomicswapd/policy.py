@@ -125,12 +125,37 @@ def tier_sizes(total_sat: int, num_offers: int, min_sat: int, max_sat: int) -> L
     return tiers
 
 
-def tier_rate(market_rate: float, tier_index: int, num_tiers: int, fee_percent: float) -> float:
-    """The smallest tier pays the floor fee; larger tiers up to +4 points."""
+def ladder_sizes(total_sat: int, ladder_mars: Iterable[float], min_sat: int, max_sat: int) -> List[int]:
+    """The operator's own offer sizes, smallest first, as many as the budget covers."""
+    if total_sat < MIN_BALANCE_THRESHOLD_MARS * COIN:
+        return []
+    sizes, left = [], total_sat
+    for mars in sorted(ladder_mars):
+        size = int(round(mars * COIN))
+        if not min_sat <= size <= max_sat:
+            continue
+        if size > left:
+            break
+        sizes.append(size)
+        left -= size
+    return sizes
+
+
+def offer_sizes(total_sat: int, maker) -> List[int]:
+    """The ladder when the operator set one, else 1:2:3 tiers."""
+    min_sat, max_sat = int(maker.min_offer_mars * COIN), int(maker.max_offer_mars * COIN)
+    if maker.offer_ladder_mars:
+        return ladder_sizes(total_sat, maker.offer_ladder_mars, min_sat, max_sat)
+    return tier_sizes(total_sat, maker.num_offers, min_sat, max_sat)
+
+
+def tier_rate(market_rate: float, tier_index: int, num_tiers: int, fee_percent: float,
+              premium_percent: float = MAX_TIER_PREMIUM * 100) -> float:
+    """The smallest tier pays the floor fee; larger tiers up to +premium_percent points."""
     floor = fee_percent / 100
     if num_tiers <= 1:
         return market_rate * (1 + floor)
-    return market_rate * (1 + floor + MAX_TIER_PREMIUM * tier_index / (num_tiers - 1))
+    return market_rate * (1 + floor + premium_percent / 100 * tier_index / (num_tiers - 1))
 
 
 def compete(rate: float, competing_rates: Iterable[float], market_rate: float,
@@ -172,12 +197,12 @@ def plan_offers(*, market_rate: Optional[float], inventory_sat: int, locked_sat:
         reserve_percent=maker.reserve_percent,
         cap_percent=maker.inventory_cap_percent,
         daily_remaining_sat=daily_remaining_sat)
-    sizes = tier_sizes(budget, maker.num_offers,
-                       int(maker.min_offer_mars * COIN), int(maker.max_offer_mars * COIN))
+    sizes = offer_sizes(budget, maker)
     competing_rates = list(competing_rates)
     plan = []
     for i, mars_sat in enumerate(sizes):
-        rate = tier_rate(market_rate, i, len(sizes), maker.fee_percent)
+        rate = tier_rate(market_rate, i, len(sizes), maker.fee_percent,
+                         getattr(maker, 'tier_premium_percent', MAX_TIER_PREMIUM * 100))
         rate = compete(rate, competing_rates, market_rate, maker.fee_percent)
         btc_sat = int(mars_sat * rate)
         if btc_sat <= 0:

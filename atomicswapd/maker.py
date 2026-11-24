@@ -11,12 +11,17 @@ maker needs on top:
 * at most N swaps in progress per buyer (relay client tag);
 * prices only from fresh market data, never a fallback;
 * no competing against its own earlier offers;
-* expiring superseded offers so they stop being polled.
+* expiring superseded offers so they stop being polled, and deleting them
+  an hour later unless a buyer touched them;
+* an optional ladder of offer sizes and a configurable tier premium;
+* a time limit on each refresh, so a silent relay cannot stall posting.
 """
 
+import asyncio
 import json
 import logging
 import os
+import sqlite3
 import time
 from typing import Dict, List, Optional
 
@@ -34,6 +39,7 @@ log = logging.getLogger(__name__)
 
 DAY = 24 * 3600
 EXPIRE_GRACE_SEC = 600
+PRUNE_AFTER_SEC = 3600       # expired offers with no buyer are deleted after this
 
 # A maker swap in these states has MARS committed to a buyer.
 COMMITTED = (SwapState.MARS_LOCKED.value, SwapState.BTC_LOCKED.value)
@@ -119,7 +125,7 @@ class CappedAutoMaker(AutoMaker):
         c.enabled = cfg.mode == 'live'
         c.btc_receive_address = m.btc_receive_address
         c.fee_percent = m.fee_percent
-        c.num_offers = m.num_offers
+        c.num_offers = len(m.offer_ladder_mars) or m.num_offers
         c.min_single_swap_sat = int(m.min_offer_mars * policy.COIN)
         c.max_single_swap_sat = int(m.max_offer_mars * policy.COIN)
         c.daily_limit_mars_sat = int(m.daily_limit_mars * policy.COIN)
@@ -168,13 +174,30 @@ class CappedAutoMaker(AutoMaker):
         return [o for o in self.orderbook.get_offers()
                 if o.maker_pubkey not in mine and o.maker_address != address]
 
+    def calculate_offer_sizes(self) -> list:
+        """The operator's ladder (or 1:2:3 tiers), within the budget."""
+        total = min(self.get_available_balance_sat(), self.get_remaining_daily_limit_sat())
+        return policy.offer_sizes(total, self.cfg.maker)
+
+    def calculate_tiered_rate(self, market_rate: float, tier_index: int, num_tiers: int) -> float:
+        m = self.cfg.maker
+        return policy.tier_rate(market_rate, tier_index, num_tiers, m.fee_percent,
+                                m.tier_premium_percent)
+
     async def create_offers(self):
+        timeout = self.cfg.maker.refresh_timeout_seconds
         try:
             self.expire_stale_offers()
             if self.cfg.mode == 'live':
-                await super().create_offers()
+                # The Auto-Maker awaits the relays without time limits; one
+                # that never answers used to stop all posting for days.
+                await asyncio.wait_for(super().create_offers(), timeout)
                 self.last_refresh = time.time()
             self.last_error = None
+        except asyncio.TimeoutError:
+            self.last_error = f'a refresh took over {timeout} s and was abandoned; retrying'
+            log.warning(self.last_error)
+            raise
         except Exception as e:
             self.last_error = str(e)
             raise
@@ -187,7 +210,35 @@ class CappedAutoMaker(AutoMaker):
             self.engine.db.save(s)
         if stale:
             log.info('expired %d superseded offers', len(stale))
+        self.prune_expired_offers()
         return len(stale)
+
+    def prune_expired_offers(self, older_than_sec: float = PRUNE_AFTER_SEC) -> int:
+        """Delete offers that expired without a buyer.
+
+        Every refresh posts a fresh set, and the swap engine reads every
+        record on each call, so these would otherwise pile up (about 10,700
+        after two weeks with three offers) and slow every refresh. Swaps a
+        buyer touched are kept forever.
+        """
+        path = getattr(self.engine.db, 'db_path', None)
+        if not path:
+            return 0
+        cutoff = time.time() - older_than_sec
+        conn = sqlite3.connect(path)
+        try:
+            n = conn.execute(
+                "DELETE FROM swaps WHERE state = ? AND updated_at < ? "
+                "AND json_extract(data, '$.role') = ? "
+                "AND COALESCE(json_extract(data, '$.peer_pubkey'), '') = '' "
+                "AND COALESCE(json_extract(data, '$.mars_funding_txid'), '') = ''",
+                (SwapState.EXPIRED.value, cutoff, SwapRole.MAKER.value)).rowcount
+            conn.commit()
+        finally:
+            conn.close()
+        if n:
+            log.info('pruned %d expired offers that never had a buyer', n)
+        return n
 
 
 class GuardedSwapWorker(SwapWorker):

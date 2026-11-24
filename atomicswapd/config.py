@@ -36,8 +36,7 @@ class Server:
 
 DEFAULT_SERVERS = [
     Server('electrum.marscoin.org'),
-    Server('147.182.177.23', tls_verify=False),
-    Server('164.90.138.207', tls_verify=False),
+    Server('electrum2.marscoin.org'),
 ]
 
 
@@ -48,12 +47,22 @@ class Maker:
     # Pricing and sizing, as in the Electrum-Mars Auto-Maker
     fee_percent: float = 5.0          # minimum spread over the market rate
     num_offers: int = 3               # tiers, sized 1:2:3...
+    # Explicit offer sizes in MARS, e.g. [10, 25, 50, 100]. Repeat a size to
+    # offer it more than once. Replaces num_offers: sizes are posted smallest
+    # first, as many as the budget covers. Empty: 1:2:3 tiers.
+    offer_ladder_mars: List[float] = field(default_factory=list)
+    # Extra spread on the largest offer, in points. The smallest offer pays
+    # fee_percent and the others scale in between; 0 prices every offer alike.
+    tier_premium_percent: float = 4.0
     min_offer_mars: float = 10
     max_offer_mars: float = 1000
     daily_limit_mars: float = 10000
     reserve_percent: float = 20       # never offered
     offer_minutes: float = 15         # offers expire unless refreshed
     refresh_seconds: int = 300
+    # A refresh that runs longer is abandoned and retried at the next one, so
+    # a relay that never answers cannot stall the maker.
+    refresh_timeout_seconds: int = 120
     # Exposure: MARS locked in pending swaps plus MARS on offer never
     # exceeds this share of inventory.
     inventory_cap_percent: float = 30
@@ -111,6 +120,14 @@ class Config:
             raise ConfigError('maker.num_offers must be at least 1')
         if not 0 < m.min_offer_mars <= m.max_offer_mars:
             raise ConfigError('need 0 < maker.min_offer_mars <= maker.max_offer_mars')
+        if any(not m.min_offer_mars <= s <= m.max_offer_mars for s in m.offer_ladder_mars):
+            raise ConfigError('every size in maker.offer_ladder_mars must be between '
+                              'maker.min_offer_mars and maker.max_offer_mars')
+        if m.tier_premium_percent < 0:
+            raise ConfigError('maker.tier_premium_percent must not be negative')
+        if not 10 <= m.refresh_timeout_seconds < m.refresh_seconds:
+            raise ConfigError('maker.refresh_timeout_seconds must be >= 10 and shorter '
+                              'than maker.refresh_seconds')
         if not 1 <= m.offer_minutes <= 60:
             raise ConfigError('maker.offer_minutes must be between 1 and 60')
         if m.refresh_seconds < 60 or m.refresh_seconds >= m.offer_minutes * 60:
