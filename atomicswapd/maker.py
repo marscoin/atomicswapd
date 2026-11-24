@@ -189,9 +189,7 @@ class CappedAutoMaker(AutoMaker):
         try:
             self.expire_stale_offers()
             if self.cfg.mode == 'live':
-                # The Auto-Maker awaits the relays without time limits; one
-                # that never answers used to stop all posting for days.
-                await asyncio.wait_for(super().create_offers(), timeout)
+                await self._refresh_with_time_limit(timeout)
                 self.last_refresh = time.time()
             self.last_error = None
         except asyncio.TimeoutError:
@@ -201,6 +199,28 @@ class CappedAutoMaker(AutoMaker):
         except Exception as e:
             self.last_error = str(e)
             raise
+
+    async def _refresh_with_time_limit(self, timeout: float):
+        """Run the Auto-Maker's refresh, giving up after ``timeout`` seconds.
+
+        The Auto-Maker awaits the relays without time limits, and the relay
+        client can swallow a cancellation and carry on, so asyncio.wait_for
+        (which waits for the cancelled refresh to finish) once hung for 17
+        minutes. Here the loop moves on at once. A refresh that is still
+        running is never doubled: the next one waits its turn instead of
+        posting a second set of offers.
+        """
+        old = getattr(self, '_refresh_task', None)
+        if old is not None and not old.done():
+            old.cancel()
+            raise RuntimeError('an abandoned refresh is still running; not posting twice')
+        task = asyncio.ensure_future(AutoMaker.create_offers(self))
+        self._refresh_task = task
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            task.cancel()
+            raise asyncio.TimeoutError()
+        task.result()
 
     def expire_stale_offers(self) -> int:
         stale = stale_offers(self.swaps(), self.cfg.maker.offer_minutes * 60, time.time())

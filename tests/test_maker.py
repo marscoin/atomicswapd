@@ -223,3 +223,28 @@ def test_a_hanging_refresh_is_abandoned(tmp_path, monkeypatch):
     with pytest.raises(asyncio.TimeoutError):
         asyncio.run(am.create_offers())
     assert 'abandoned' in am.last_error and am.last_refresh is None
+
+
+def test_a_refresh_that_ignores_cancellation_is_not_waited_for_or_doubled(tmp_path, monkeypatch):
+    am = maker.CappedAutoMaker(FakeEngine(), OrderBook(), make_cfg(tmp_path), fresh_market())
+    am.cfg.mode = 'live'
+    am.cfg.maker.refresh_timeout_seconds = 0.05
+    runs = []
+
+    async def stubborn(self):
+        runs.append(1)
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:      # what the relay client can do
+            await asyncio.sleep(3600)       # ...and carry on (until cancelled again)
+    monkeypatch.setattr(AutoMaker, 'create_offers', stubborn)
+
+    async def scenario():
+        t = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError):
+            await am.create_offers()
+        assert time.monotonic() - t < 1                     # did not wait for it to stop
+        with pytest.raises(RuntimeError, match='not posting twice'):
+            await am.create_offers()
+        assert len(runs) == 1
+    asyncio.run(scenario())
