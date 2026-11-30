@@ -542,6 +542,8 @@ class MakerSwapEngine(SwapEngine):
         if swap.mars_funding_txid:
             await self.broadcast_funding(swap)
             return swap.mars_funding_txid
+        if swap.state != SwapState.CREATED.value:
+            raise Exception(f'swap {swap_id[:8]} is {swap.state}; not locking MARS')
         if self.funding_guard is not None:
             problem, final = await self.funding_guard(swap)
             if problem:

@@ -66,6 +66,8 @@ class Maker:
     # Exposure: MARS locked in pending swaps plus MARS on offer never
     # exceeds this share of inventory.
     inventory_cap_percent: float = 30
+    # Never offer MARS for less than this many satoshis each (0: no floor).
+    floor_sats_per_mars: float = 0
     # Swaps in progress allowed per buyer (per relay client tag)
     max_pending_per_taker: int = 1
     # Of those, how many may have MARS locked and no BTC paid yet. Buyers
@@ -84,6 +86,14 @@ class Config:
     market_seconds: float = 60
     # Prices older than this are not used to plan offers.
     max_price_age_seconds: float = 600
+    # Offers are priced only while at least two of the three price sources
+    # (price.marscoin.org, CoinGecko, CoinPaprika) agree within this...
+    price_max_spread_percent: float = 15
+    # ...and pause for price_jump_pause_minutes after the agreed price moves
+    # more than price_jump_percent within price_jump_window_minutes.
+    price_jump_percent: float = 10
+    price_jump_window_minutes: float = 15
+    price_jump_pause_minutes: float = 30
     api_host: str = '0.0.0.0'
     api_port: int = 8080
     max_stream_clients: int = 200
@@ -126,6 +136,15 @@ class Config:
         if any(not m.min_offer_mars <= s <= m.max_offer_mars for s in m.offer_ladder_mars):
             raise ConfigError('every size in maker.offer_ladder_mars must be between '
                               'maker.min_offer_mars and maker.max_offer_mars')
+        if m.floor_sats_per_mars < 0:
+            raise ConfigError('maker.floor_sats_per_mars must not be negative')
+        if not 0 < self.price_max_spread_percent <= 50:
+            raise ConfigError('price_max_spread_percent must be in (0, 50]')
+        if not 0 < self.price_jump_percent <= 100:
+            raise ConfigError('price_jump_percent must be in (0, 100]')
+        if self.price_jump_window_minutes <= 0 or self.price_jump_pause_minutes < 0:
+            raise ConfigError('price_jump_window_minutes must be positive and '
+                              'price_jump_pause_minutes not negative')
         if m.tier_premium_percent < 0:
             raise ConfigError('maker.tier_premium_percent must not be negative')
         if not 10 <= m.refresh_timeout_seconds < m.refresh_seconds:

@@ -44,7 +44,8 @@ def make_cfg(tmp_path, **maker_kw):
 
 
 def fresh_market(mars_btc=8.6e-7, age=0):
-    m = Market(mars_usd=mars_btc * 80_000, btc_usd=80_000, prices_at=time.time() - age)
+    m = Market(mars_usd=mars_btc * 80_000, btc_usd=80_000, prices_at=time.time() - age,
+               rate=mars_btc, rate_sources=['marscoin', 'coingecko'])
     return SimpleNamespace(market=m)
 
 

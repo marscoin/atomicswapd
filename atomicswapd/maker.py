@@ -15,7 +15,10 @@ maker needs on top:
   the buyer's pay window closes;
 * acceptances read only from the configured relays, and only if they
   came in before the offer expired;
-* prices only from fresh market data, never a fallback;
+* prices only from fresh market data on which at least two sources
+  agree, never a fallback, and never below the operator's floor; while
+  prices are missing, disagree or just jumped, posted offers are
+  withdrawn and nothing new is posted;
 * no competing against its own earlier offers;
 * expiring superseded offers so they stop being polled, and deleting them
   an hour later unless a buyer touched them;
@@ -204,6 +207,8 @@ class CappedAutoMaker(AutoMaker):
         self.save_config()
         self.last_error: Optional[str] = None
         self.last_refresh: Optional[float] = None
+        self.paused: Optional[str] = None       # why offers are not posted now
+        self._guarding = False
 
     def swaps(self) -> List[SwapData]:
         return self.engine.get_all_swaps()
@@ -212,16 +217,23 @@ class CappedAutoMaker(AutoMaker):
         confirmed = self.engine.wallet.get_balance()[0]
         return confirmed + locked_sat(self.swaps())
 
+    def posting_problem(self) -> Optional[str]:
+        """Why no offers may be posted now, or None."""
+        m = self.market.market
+        if m.offer_rate(self.cfg.max_price_age_seconds):
+            return None
+        return m.problem or 'no fresh market price'
+
     async def fetch_market_price(self) -> Optional[dict]:
         m = self.market.market
-        age = m.price_age()
-        if not m.mars_btc or age is None or age > self.cfg.max_price_age_seconds:
-            log.warning('no fresh market price; not posting offers')
+        rate = m.offer_rate(self.cfg.max_price_age_seconds)
+        if not rate:
+            log.warning('not posting offers: %s', self.posting_problem())
             return None
-        self.stats.last_price_mars_usd = m.mars_usd
-        self.stats.last_price_btc_usd = m.btc_usd
-        self.stats.last_rate_mars_btc = m.mars_btc
-        return {'mars_usd': m.mars_usd, 'btc_usd': m.btc_usd, 'mars_btc': m.mars_btc}
+        self.stats.last_price_mars_usd = m.mars_usd or 0.0
+        self.stats.last_price_btc_usd = m.btc_usd or 0.0
+        self.stats.last_rate_mars_btc = rate
+        return {'mars_usd': m.mars_usd or 0.0, 'btc_usd': m.btc_usd or 0.0, 'mars_btc': rate}
 
     def get_available_balance_sat(self) -> int:
         swaps = self.swaps()
@@ -249,8 +261,14 @@ class CappedAutoMaker(AutoMaker):
 
     def calculate_tiered_rate(self, market_rate: float, tier_index: int, num_tiers: int) -> float:
         m = self.cfg.maker
-        return policy.tier_rate(market_rate, tier_index, num_tiers, m.fee_percent,
-                                m.tier_premium_percent)
+        return policy.with_floor(policy.tier_rate(market_rate, tier_index, num_tiers,
+                                                  m.fee_percent, m.tier_premium_percent),
+                                 m.floor_sats_per_mars)
+
+    def _adjust_rate_for_competition(self, rate: float, competing: list) -> float:
+        """Undercutting never goes below the operator's floor either."""
+        return policy.with_floor(super()._adjust_rate_for_competition(rate, competing),
+                                 self.cfg.maker.floor_sats_per_mars)
 
     async def create_offers(self):
         timeout = self.cfg.maker.refresh_timeout_seconds
@@ -282,13 +300,86 @@ class CappedAutoMaker(AutoMaker):
         if old is not None and not old.done():
             old.cancel()
             raise RuntimeError('an abandoned refresh is still running; not posting twice')
-        task = asyncio.ensure_future(AutoMaker.create_offers(self))
+        task = asyncio.ensure_future(self._refresh())
         self._refresh_task = task
         done, _ = await asyncio.wait({task}, timeout=timeout)
         if not done:
             task.cancel()
             raise asyncio.TimeoutError()
         task.result()
+
+    async def _refresh(self):
+        """Post a fresh set of offers, or, while posting is paused, take the
+        posted ones down."""
+        problem = self.posting_problem()
+        if problem:
+            if problem != self.paused:
+                log.warning('offers paused: %s', problem)
+            self.paused = problem
+            await self.withdraw_offers(problem)
+            return
+        if self.paused:
+            log.info('offers resume')
+        self.paused = None
+        await AutoMaker.create_offers(self)
+
+    def _refreshing(self) -> bool:
+        task = getattr(self, '_refresh_task', None)
+        return task is not None and not task.done()
+
+    async def guard_offers(self):
+        """Between refreshes: withdraw the posted offers at once when
+        posting must pause (a price jump, sources that stop agreeing)."""
+        if self.cfg.mode != 'live' or self._guarding or self._refreshing():
+            return
+        problem = self.posting_problem()
+        if not problem or not self.orderbook.get_my_offers():
+            return
+        self._guarding = True
+        try:
+            self.paused = problem
+            await asyncio.wait_for(self.withdraw_offers(problem),
+                                   self.cfg.maker.refresh_timeout_seconds)
+        except Exception as e:
+            log.warning('withdrawing offers: %s', e)
+        finally:
+            self._guarding = False
+
+    async def withdraw_offers(self, reason: str, only=None) -> int:
+        """Take our posted offers (those ``only`` selects) off the relays.
+
+        An offer a buyer already took is left to the swap worker. The swap
+        behind each withdrawn offer is expired at once, so an acceptance
+        that still reaches a relay is never acted on.
+        """
+        offers = [o for o in self.orderbook.get_my_offers() if only is None or only(o)]
+        if not offers:
+            return 0
+        network = self.engine.network
+        interfaces = []
+        if network is not None:
+            with network.interfaces_lock:
+                interfaces = list(network.interfaces.values())
+        withdrawn = 0
+        for offer in offers:
+            if interfaces and await self._has_acceptance(offer.offer_id, interfaces):
+                continue
+            self.orderbook.remove_offer(offer.offer_id)
+            swap = self.engine.get_swap(offer.offer_id)
+            if swap and swap.state == SwapState.CREATED.value and not swap.peer_pubkey:
+                swap.state = SwapState.EXPIRED.value
+                swap.error_msg = f'offer withdrawn: {reason}'
+                self.engine.db.save(swap)
+            for iface in interfaces:
+                try:
+                    await iface.session.send_request('atomicswap.cancel_offer',
+                                                     [offer.offer_id], timeout=10)
+                except Exception:
+                    pass
+            withdrawn += 1
+        if withdrawn:
+            log.warning('withdrew %d offer(s): %s', withdrawn, reason)
+        return withdrawn
 
     def expire_stale_offers(self) -> int:
         stale = stale_offers(self.swaps(), self.cfg.maker.offer_minutes * 60, time.time())

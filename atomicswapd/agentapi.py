@@ -123,7 +123,8 @@ def _market_rate(st: dict) -> Optional[float]:
 def market_view(st: dict, now: float) -> dict:
     m = _market(st)
     price_age = age(m.prices_at, now) if m else None
-    fresh = price_age is not None and price_age <= st['max_price_age_seconds'] and bool(m.mars_btc)
+    fresh = (price_age is not None and price_age <= st['max_price_age_seconds']
+             and bool(m.mars_btc) and not getattr(m, 'problem', None))
     rate = m.mars_btc if m else None
     open_offers = offers_list(st, now)
     return {
@@ -135,6 +136,10 @@ def market_view(st: dict, now: float) -> dict:
             'usd_per_btc': m.btc_usd if m else None,
             'usd_per_mars_source': 'price.marscoin.org (CoinMarketCap listing 154)',
             'usd_per_btc_source': 'mempool.space',
+            'btc_per_mars_source': ('median of the sources that agree: price.marscoin.org over '
+                                    'mempool.space, CoinGecko, CoinPaprika'),
+            'btc_per_mars_sources_used': list(getattr(m, 'rate_sources', None) or []) if m else [],
+            'offers_paused_because': getattr(m, 'problem', None) if m else None,
             'updated_at': iso(m.prices_at) if m else None,
             'updated_at_unix': unix(m.prices_at) if m else None,
             'age_seconds': price_age,

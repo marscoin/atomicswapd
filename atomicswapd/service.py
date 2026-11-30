@@ -302,11 +302,11 @@ class Service:
             if self.automaker.last_error:
                 out['refresh_error'] = self.automaker.last_error
             m = self.market.market if self.market else None
-            fresh = (m and m.mars_btc and m.price_age() is not None
-                     and m.price_age() <= self.cfg.max_price_age_seconds)
+            if self.automaker.paused:
+                out['paused'] = self.automaker.paused
             competing = [o['rate'] for o in self._public_offers() if not o['ours']]
             plan = policy.plan_offers(
-                market_rate=m.mars_btc if fresh else None,
+                market_rate=m.offer_rate(self.cfg.max_price_age_seconds) if m else None,
                 inventory_sat=inventory, locked_sat=locked,
                 daily_remaining_sat=self.automaker.get_remaining_daily_limit_sat(),
                 competing_rates=competing, maker=self.cfg.maker)
@@ -365,6 +365,8 @@ class Service:
             if self.automaker:
                 # Swap state belongs to Electrum's loop; change it there.
                 self.node.loop.call_soon_threadsafe(self.automaker.expire_stale_offers)
+                if self.cfg.mode == 'live':
+                    asyncio.run_coroutine_threadsafe(self.automaker.guard_offers(), self.node.loop)
             self._track_swaps()
             self.touch()
             try:
@@ -496,7 +498,7 @@ class Service:
     async def _wait_for_price(self, timeout: float):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self.stop.is_set():
-            if self.market.market.mars_btc:
+            if self.market.market.rate:
                 return True
             await asyncio.sleep(0.5)
         log.warning('no market price after %.0f s; the maker will retry at its next refresh', timeout)
@@ -506,7 +508,12 @@ class Service:
         timeout = aiohttp.ClientTimeout(total=20)
         self.session = aiohttp.ClientSession(timeout=timeout,
                                              headers={'User-Agent': f'atomicswapd/{__version__}'})
-        self.market = MarketFeed(self.session)
+        cfg = self.cfg
+        self.market = MarketFeed(self.session, max_age=cfg.max_price_age_seconds,
+                                 max_spread_percent=cfg.price_max_spread_percent,
+                                 jump_percent=cfg.price_jump_percent,
+                                 jump_window_sec=cfg.price_jump_window_minutes * 60,
+                                 jump_pause_sec=cfg.price_jump_pause_minutes * 60)
         self.market.on_btc_block = self._on_btc_block
         tasks = [asyncio.create_task(r.run(self.stop)) for r in self.relays]
         tasks.append(asyncio.create_task(self.market.run(self.stop, self.cfg.market_seconds)))

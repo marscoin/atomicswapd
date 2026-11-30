@@ -38,6 +38,7 @@ These are requirements, not settings:
   - At most 30% of inventory locked in pending swaps at once.
   - One pending swap per buyer (per ElectrumX client tag).
   - Small offers by default, with bigger limits for buyers who have completed swaps before.
+- **Prices from sources that agree.** Offers are priced from price.marscoin.org (over mempool.space's BTC price), CoinGecko and CoinPaprika, and only while at least two of them are fresh and within 15% of each other. After the price moves more than 10% within 15 minutes, offers pause for 30 minutes. While paused, posted offers are withdrawn; `.market.problem` says why. An optional floor (`floor_sats_per_mars`) is never undercut.
 - **No raw IP addresses.** Abuse limits use the keyed client tags the relay servers provide.
 - **Hot wallet only.** The daemon holds only the inventory it is selling. Profits are swept out.
 - **The operator interface is private** and separate from anything the public can reach.
@@ -157,7 +158,7 @@ Within a minute your offers appear in the order book, marked **OURS**, and `atom
 | Stage `needs_wallet` after creating one | The daemon opens the wallet at start. `fly apps restart`. |
 | Stage `wallet_error` | Usually a different `ATOMICSWAPD_WALLET_PASSWORD` than the wallet was created with. Don't create a new wallet over the old one. |
 | `needs_funds` although you sent MARS | Wait for a block, and for the sync to finish. Below 667 MARS nothing is posted with the default 30% cap. |
-| Live, but no offers | Check `.market.error` in `/api/snapshot`. Without a fresh price the maker posts nothing, by design. |
+| Live, but no offers | Check `.market.error` in `/api/snapshot`. Without a fresh price that two sources agree on the maker posts nothing, by design. |
 
 ### With Docker anywhere
 

@@ -182,6 +182,11 @@ def compete(rate: float, competing_rates: Iterable[float], market_rate: float,
     return max(rate - (rate - best) / 2, floor)
 
 
+def with_floor(rate: float, floor_sats_per_mars: float) -> float:
+    """``rate`` (BTC per MARS), raised to the operator's floor price if set."""
+    return max(rate, (floor_sats_per_mars or 0) / COIN)
+
+
 @dataclass
 class PlannedOffer:
     tier: int
@@ -215,6 +220,7 @@ def plan_offers(*, market_rate: Optional[float], inventory_sat: int, locked_sat:
         rate = tier_rate(market_rate, i, len(sizes), maker.fee_percent,
                          getattr(maker, 'tier_premium_percent', MAX_TIER_PREMIUM * 100))
         rate = compete(rate, competing_rates, market_rate, maker.fee_percent)
+        rate = with_floor(rate, getattr(maker, 'floor_sats_per_mars', 0))
         btc_sat = int(mars_sat * rate)
         if btc_sat <= 0:
             continue
