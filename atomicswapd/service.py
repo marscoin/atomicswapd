@@ -3,6 +3,7 @@
 import asyncio
 import collections
 import logging
+import math
 import os
 import time
 from typing import Dict, List, Optional
@@ -66,6 +67,35 @@ def setup_stage(maker: dict, *, mode: str, payout_set: bool, cap_percent: float)
         return stage('live', 'Live. The first offers are posted at the next refresh '
                      '(every few minutes).')
     return stage('live', 'Live and posting offers.')
+
+
+PUBLIC_BALANCE_FIGURES = ('confirmed', 'unconfirmed', 'locked', 'on_offer', 'inventory',
+                          'sold_today')
+
+
+def rounded(value: float, digits: int = 2) -> float:
+    """``value`` to ``digits`` significant figures (12,345 -> 12,000)."""
+    if not value:
+        return 0
+    places = digits - 1 - math.floor(math.log10(abs(value)))
+    out = round(value, places)
+    return int(out) if places <= 0 else out
+
+
+def public_maker(maker: dict) -> dict:
+    """The maker's status as the public sees it: balances to two
+    significant figures and exposure to 5 points, so the snapshot doesn't
+    show the hot wallet's exact holdings."""
+    bal = maker.get('balance')
+    if not bal:
+        return maker
+    shown = dict(bal)
+    for key in PUBLIC_BALANCE_FIGURES:
+        if isinstance(shown.get(key), (int, float)):
+            shown[key] = rounded(shown[key])
+    if isinstance(shown.get('exposure_percent'), (int, float)):
+        shown['exposure_percent'] = 5 * round(shown['exposure_percent'] / 5)
+    return {**maker, 'balance': shown}
 
 
 class Service:
@@ -342,12 +372,16 @@ class Service:
         m = self.market.market if self.market else None
         now = time.time()
         ours = self._our_offer_ids()
-        return book.sorted_book([
-            book.public_offer(e, now=now, market_rate=m.mars_btc if m else None,
-                              mars_height=self.mars_height,
-                              btc_height=m.btc_height if m else None,
-                              taken=oid in self.taken, ours=oid in ours)
-            for oid, e in self.offers.items()])
+        offers = []
+        for oid, e in self.offers.items():
+            try:
+                offers.append(book.public_offer(
+                    e, now=now, market_rate=m.mars_btc if m else None,
+                    mars_height=self.mars_height, btc_height=m.btc_height if m else None,
+                    taken=oid in self.taken, ours=oid in ours))
+            except Exception as ex:          # one bad offer never breaks the snapshot
+                log.debug('skipping offer %s: %s', str(oid)[:12], ex)
+        return book.sorted_book(offers)
 
     async def _poll_book(self):
         while not self.stop.is_set():
@@ -432,6 +466,7 @@ class Service:
         m = self.market.market if self.market else None
         offers = self._public_offers()
         maker = self.maker_status()
+        setup = self.setup_status(maker)          # from the exact figures
         return {
             'version': __version__,
             'revision': self.revision,
@@ -452,8 +487,8 @@ class Service:
             'book': offers,
             'depth': book.depth(offers),
             'timeline': policy.timeline(self.mars_height, m.btc_height if m else None),
-            'maker': maker,
-            'setup': self.setup_status(maker),
+            'maker': public_maker(maker),
+            'setup': setup,
             'events': list(self.events)[-60:],
         }
 

@@ -134,3 +134,60 @@ def test_empty_history_is_never_cached():
             r = await client.get('/api/history')
             assert r.headers['Cache-Control'] == 'max-age=300'
     asyncio.run(go())
+
+
+# ---------------------------------------------------------------- malformed offers
+
+BAD_OFFERS = [
+    'not an object',
+    None,
+    dict(raw('nan-expiry'), expires_at=float('nan')),
+    dict(raw('inf-amount'), mars_amount_sat=float('inf')),
+    dict(raw('bool-amount'), btc_amount_sat=True),
+    dict(raw('text-locktime'), mars_locktime='soon'),
+    dict(raw('list-locktime'), mars_locktime=[1]),
+    dict(raw('text-seen'), last_seen='yesterday'),
+    dict(raw('dict-address'), maker_address={'a': 1}),
+    dict(raw('fraction'), btc_amount_sat=1.5),
+    dict(raw(), offer_id=['x']),
+]
+
+
+def test_malformed_offers_never_break_the_book():
+    merged = book.merge_offers({'r1': BAD_OFFERS + [raw('good')], 'r2': 'garbage'}, NOW)
+    assert list(merged) == ['good']
+    shown = [book.public_offer(e, now=NOW, market_rate=None, mars_height=3_000_000,
+                               btc_height=900_000, taken=False, ours=False)
+             for e in merged.values()]
+    assert [o['id'] for o in shown] == ['good']
+
+
+def test_malformed_offers_never_break_the_snapshot():
+    from atomicswapd.service import Service
+    svc = Service(config.Config())
+    svc.offers = book.merge_offers({'r1': BAD_OFFERS + [raw('good')]}, NOW)
+    svc.offers['sneaked-in'] = {'raw': {'offer_id': 'x', 'mars_amount_sat': 0, 'btc_amount_sat': 1,
+                                        'expires_at': NOW + 60}, 'relays': {'r1'}}
+    snap = svc.snapshot()
+    assert [o['id'] for o in snap['book']] == ['good']
+    json.dumps(snap)
+
+
+# ---------------------------------------------------------------- public figures
+
+def test_the_snapshot_rounds_balances_but_stages_on_exact_ones():
+    from types import SimpleNamespace
+    from atomicswapd.service import Service, public_maker, rounded
+    assert [rounded(x) for x in (12_345.678, 666.4, 3.14159, 0)] == [12_000, 670, 3.1, 0]
+    svc = Service(config.Config())
+    svc.engine = SimpleNamespace(get_all_swaps=lambda: [])
+    svc.orderbook = SimpleNamespace(_my_offers={})
+    synced = {'wallet_ready': True, 'wallet_synced': True, 'local_height': 10, 'server_height': 10}
+    svc.node = SimpleNamespace(wallet=SimpleNamespace(get_balance=lambda: (66_612_345_678, 0, 0),
+                                                      get_receiving_address=lambda: 'mars1q'),
+                               status=lambda: synced)
+    snap = svc.snapshot()
+    assert snap['maker']['balance']['inventory'] == 670          # 666.12345678 MARS, rounded
+    assert snap['maker']['balance']['confirmed'] == 670
+    assert snap['setup']['stage'] == 'needs_funds'               # 666 < 667, exactly
+    assert public_maker({'balance': {'exposure_percent': 27.3}})['balance']['exposure_percent'] == 25

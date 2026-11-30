@@ -1,5 +1,6 @@
 """The public order book, merged from every relay."""
 
+import math
 import time
 from typing import Dict, Iterable, List, Optional
 
@@ -16,29 +17,68 @@ def merge_offers(per_relay: Dict[str, Iterable[dict]], now: float) -> Dict[str, 
     """
     merged: Dict[str, dict] = {}
     for relay, offers in per_relay.items():
+        if not isinstance(offers, (list, tuple)):
+            continue
         for o in offers:
             try:
-                oid = str(o['offer_id'])
-                mars_sat, btc_sat = int(o['mars_amount_sat']), int(o['btc_amount_sat'])
-                expires_at = float(o['expires_at'])
-            except (KeyError, TypeError, ValueError):
+                oid, mars_sat, btc_sat, expires_at, last_seen = _checked(o)
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
             if mars_sat <= 0 or btc_sat <= 0 or expires_at <= now:
                 continue
             entry = merged.get(oid)
-            if entry is None or float(o.get('last_seen') or 0) > float(entry['raw'].get('last_seen') or 0):
-                merged[oid] = {'raw': o, 'relays': set(entry['relays']) if entry else set()}
+            if entry is None or last_seen > entry['last_seen']:
+                merged[oid] = {'raw': o, 'relays': set(entry['relays']) if entry else set(),
+                               'last_seen': last_seen}
             merged[oid]['relays'].add(relay)
     return merged
+
+
+def _whole(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TypeError('not a number')
+    number = float(value)
+    if not math.isfinite(number) or number != int(number):
+        raise ValueError('not a whole number')
+    return int(number)
+
+
+def _finite(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TypeError('not a number')
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('not finite')
+    return number
+
+
+def _checked(o):
+    """The fields every view of an offer relies on, or an exception.
+
+    Offers are untrusted relay data; anything that would make a view fail
+    (a missing field, NaN, a string where a number belongs) drops the
+    offer here, so one bad offer never breaks the book or the snapshot.
+    """
+    if not isinstance(o, dict):
+        raise TypeError('an offer must be an object')
+    oid = o['offer_id']
+    if not isinstance(oid, str) or not oid:
+        raise ValueError('bad offer id')
+    _whole(o.get('mars_locktime') or 0)
+    address = o.get('maker_address')
+    if address is not None and not isinstance(address, str):
+        raise TypeError('bad maker address')
+    return (oid, _whole(o['mars_amount_sat']), _whole(o['btc_amount_sat']),
+            _finite(o['expires_at']), _finite(o.get('last_seen') or 0))
 
 
 def public_offer(entry: dict, *, now: float, market_rate: Optional[float],
                  mars_height: Optional[int], btc_height: Optional[int],
                  taken: bool, ours: bool) -> dict:
     o = entry['raw']
-    mars_sat, btc_sat = int(o['mars_amount_sat']), int(o['btc_amount_sat'])
+    mars_sat, btc_sat = _whole(o['mars_amount_sat']), _whole(o['btc_amount_sat'])
     rate = btc_sat / mars_sat
-    mars_locktime = int(o.get('mars_locktime') or 0)
+    mars_locktime = _whole(o.get('mars_locktime') or 0)
     address = str(o.get('maker_address') or '')
     return {
         'id': str(o['offer_id'])[:12],
@@ -47,7 +87,7 @@ def public_offer(entry: dict, *, now: float, market_rate: Optional[float],
         'rate': rate,
         'sats_per_mars': round(rate * COIN, 2),
         'premium_percent': round((rate / market_rate - 1) * 100, 2) if market_rate else None,
-        'expires_in': round(float(o['expires_at']) - now),
+        'expires_in': round(_finite(o['expires_at']) - now),
         'maker': address[:6] + '…' + address[-4:] if len(address) > 12 else address,
         'relays': len(entry['relays']),
         'taken': taken,
