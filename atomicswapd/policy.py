@@ -35,6 +35,16 @@ MARS_FAST = 0.5
 MIN_REFUND_GAP_SEC = 3600
 MIN_BTC_WINDOW_SEC = 2 * 3600
 
+# This maker's own Bitcoin rules (stricter than Electrum-Mars's 3 blocks).
+# It claims the BTC only with at least MAKER_CLAIM_MIN_BLOCKS left before
+# the buyer's refund opens, so the claim has time to confirm while its fee
+# is raised every block; and it locks MARS only for acceptances with at
+# least MIN_ACCEPT_BLOCKS left (the wallets stop offering payment below
+# that). A claim counts once it has CLAIM_CONFIRMATIONS confirmations.
+MAKER_CLAIM_MIN_BLOCKS = 12
+MIN_ACCEPT_BLOCKS = 16
+CLAIM_CONFIRMATIONS = 6
+
 # Auto-Maker
 MIN_BALANCE_THRESHOLD_MARS = 200
 MAX_TIER_PREMIUM = 0.04
@@ -91,7 +101,8 @@ def timeline(mars_height: Optional[int], btc_height: Optional[int]) -> Optional[
         'mars_refund_sec_fast': round(mars_refund_seconds(mars_refund, mars_height)),
         'margin_sec': round(refund_margin_seconds(mars_refund, mars_height, btc_refund, btc_height)),
         'min_margin_sec': MIN_REFUND_GAP_SEC,
-        'pay_window_sec': BTC_TIMELOCK_BLOCKS * BTC_BLOCK_SEC - MIN_BTC_WINDOW_SEC,
+        'pay_window_sec': (BTC_TIMELOCK_BLOCKS - MIN_ACCEPT_BLOCKS) * BTC_BLOCK_SEC,
+        'claim_min_blocks': MAKER_CLAIM_MIN_BLOCKS,
     }
 
 

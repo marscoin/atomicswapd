@@ -8,7 +8,15 @@ This subclass changes how the maker side handles money:
 * MARS is locked at most once per swap: the funding transaction is
   signed and saved before it is broadcast, only that same transaction is
   ever re-sent, nothing is funded where a lock already exists, and a
-  refund takes back every output at the contract address.
+  refund takes back every output at the contract address;
+* the BTC claim goes out early (at least policy.MAKER_CLAIM_MIN_BLOCKS
+  before the buyer's refund opens) at the fastest fee, signals RBF, and is
+  replaced with a higher fee every block until it confirms. It is watched
+  to policy.CLAIM_CONFIRMATIONS confirmations; only then is the swap
+  done. A conflicting spend raises an alert.
+
+The claim can't be sped up with CPFP: it pays the operator's payout
+address, for which the maker has no key. Hence replace-by-fee.
 
 What the maker needs to remember beyond Electrum-Mars's SwapData lives in
 its own table of the same database file, so one backup covers both.
@@ -17,22 +25,35 @@ its own table of the same database file, so one backup covers both.
 import contextlib
 import json
 import logging
+import math
 import sqlite3
-from typing import List, Optional
+import time
+from typing import Callable, List, Optional
 
 from electrum_mars import bitcoin
-from electrum_mars.atomic_swap_htlc import create_claim_tx, create_funding_tx, create_refund_tx
+from electrum_mars.atomic_swap_htlc import (
+    btc_address_to_scriptpubkey, create_funding_tx, create_refund_tx)
 from electrum_mars.btc_monitor import BtcMonitor
 from electrum_mars.crypto import sha256
 from electrum_mars.plugins.atomic_swap.swap_engine import (
     SwapData, SwapEngine, SwapRole, SwapState)
-from electrum_mars.transaction import Transaction
+from electrum_mars.transaction import (
+    PartialTransaction, PartialTxInput, PartialTxOutput, Transaction, TxOutpoint, TxOutput)
 from electrum_mars.util import bfh
+
+from . import policy
+from .alerts import log_only
 
 log = logging.getLogger(__name__)
 
 MARS_REFUND_FEE_SAT = 100_000     # what create_refund_tx pays
 MARS_DUST_SAT = 546
+
+RBF_SEQUENCE = 0xfffffffd         # signals replace-by-fee (BIP125)
+BTC_DUST_SAT = 330                # the largest standard dust limit (P2TR)
+CLAIM_FEE_STEP = 1.25             # fee rate multiplier for each replacement
+CLAIM_FEE_CAP_SHARE = 0.5         # a claim never pays more than half the BTC in fees
+BROADCASTERS = ('https://mempool.space/api', 'https://blockstream.info/api')
 
 
 def p2wsh_script(witness_script: bytes) -> bytes:
@@ -116,17 +137,106 @@ class SwapExtras:
                              '(SELECT swap_id FROM swaps)').rowcount
 
 
+def tx_vsize(raw_hex: str) -> int:
+    """Virtual size of a complete transaction, in vbytes."""
+    full = len(raw_hex) // 2
+    stripped = len(Transaction(raw_hex).serialize_to_network(force_legacy=True)) // 2
+    return math.ceil((stripped * 3 + full) / 4)
+
+
+def build_btc_claim(*, txid: str, vout: int, value: int, witness_script: bytes,
+                    preimage: bytes, privkey: bytes, destination: str,
+                    fee_sat: int) -> PartialTransaction:
+    """A signed claim of the BTC contract that signals replace-by-fee.
+
+    Electrum-Mars's create_claim_tx, except that the input's sequence
+    number opts in to RBF, so a stuck claim can be replaced with a higher
+    fee. ``value`` must be the amount really in the contract.
+    """
+    txin = PartialTxInput(prevout=TxOutpoint(txid=bfh(txid), out_idx=vout))
+    txin._trusted_value_sats = value
+    txin.script_type = 'p2wsh'
+    txin.script_sig = b''
+    txin.witness_script = witness_script
+    txin.num_sig = 1
+    txin.nsequence = RBF_SEQUENCE
+    txout = PartialTxOutput.from_txout(TxOutput(
+        scriptpubkey=btc_address_to_scriptpubkey(destination), value=value - fee_sat))
+    tx = PartialTransaction.from_io([txin], [txout], version=2)
+    sig = bytes.fromhex(tx.sign_txin(0, privkey))
+    txin.witness = bfh(bitcoin.construct_witness([sig, preimage, b'\x01', witness_script]))
+    return tx
+
+
+def next_claim_rate(previous: float, fastest: Optional[float],
+                    conflict: Optional[float] = None) -> float:
+    """Fee rate (sat/vB) for the next version of an unconfirmed claim: at
+    least the fastest rate now, a step above the previous version, and a
+    step above a conflicting spend's rate."""
+    rate = max(fastest or 0, previous * CLAIM_FEE_STEP, previous + 1)
+    if conflict:
+        rate = max(rate, conflict * CLAIM_FEE_STEP + 1)
+    return rate
+
+
+def claim_problem(btc_locktime: int, btc_height: int) -> Optional[str]:
+    """Why it is too late to claim the BTC, or None."""
+    if not (btc_locktime and btc_height):
+        return 'missing Bitcoin block height'
+    left = btc_locktime - btc_height
+    if left < policy.MAKER_CLAIM_MIN_BLOCKS:
+        return (f'only {max(left, 0)} Bitcoin blocks before the buyer can refund '
+                f'(the maker claims with {policy.MAKER_CLAIM_MIN_BLOCKS} or more)')
+    return None
+
+
 class MakerBtcMonitor(BtcMonitor):
-    """Electrum-Mars's mempool.space client."""
+    """Electrum-Mars's mempool.space client, plus what the claim needs:
+    the fastest fee rate, who spent an output, and a second broadcaster."""
+
+    async def get_fast_fee_rate(self) -> Optional[float]:
+        fees = await self._get('/v1/fees/recommended')
+        rate = fees.get('fastestFee') if isinstance(fees, dict) else None
+        return float(rate) if isinstance(rate, (int, float)) and rate > 0 else None
+
+    async def get_outspend(self, txid: str, vout: int) -> Optional[dict]:
+        """{'spent': False} or {'spent': True, 'txid', 'vin', 'status'}; the
+        spender may be in the mempool. None if mempool.space can't say."""
+        result = await self._get(f'/tx/{txid}/outspend/{vout}')
+        return result if isinstance(result, dict) and 'spent' in result else None
+
+    async def get_tx_info(self, txid: str) -> Optional[dict]:
+        return await self._get(f'/tx/{txid}')
+
+    async def broadcast_tx(self, tx_hex: str) -> Optional[str]:
+        """Send to mempool.space and Blockstream; the txid if either took it."""
+        session = await self._get_session()
+        accepted = None
+        for base in BROADCASTERS:
+            try:
+                async with session.post(f'{base}/tx', data=tx_hex) as resp:
+                    text = (await resp.text()).strip()
+                    if resp.status == 200:
+                        accepted = accepted or text
+                    else:
+                        log.info('BTC broadcast via %s refused (%d): %s', base, resp.status, text[:200])
+            except Exception as e:
+                log.info('BTC broadcast via %s failed: %s', base, e)
+        return accepted
 
 
 class MakerSwapEngine(SwapEngine):
     """Electrum-Mars's swap engine with the maker's rules on top."""
 
-    def __init__(self, wallet, network, data_dir: str):
+    def __init__(self, wallet, network, data_dir: str, *, alert: Callable = log_only):
         super().__init__(wallet, network, data_dir)
         self.btc_monitor = MakerBtcMonitor()
         self.extras = SwapExtras(self.db.db_path)
+        self.alert = alert
+
+    def swap_secrets(self, swap: SwapData):
+        """(preimage, private key) of a maker swap."""
+        return bfh(swap.preimage), bfh(swap.my_privkey)
 
     # ---------------------------------------------------------------- amounts
 
@@ -184,39 +294,149 @@ class MakerSwapEngine(SwapEngine):
             raw = await self.network.get_transaction(txid)
         return contract_output_value(raw, txid, vout, bfh(swap.mars_htlc_script))
 
-    # ---------------------------------------------------------------- claim and refund
+    # ---------------------------------------------------------------- the BTC claim
 
     async def claim_btc(self, swap_id: str) -> str:
-        """Claim the buyer's BTC, signing the amount really locked."""
+        """Send the claim now (or move it along). Returns the latest claim."""
+        problem = await self.advance_claim(swap_id)
+        claims = self.extras.get(swap_id).get('btc_claims') or []
+        if not claims:
+            raise Exception(f'swap {swap_id[:8]}: not claimed: {problem}')
+        return claims[-1]['raw']
+
+    async def advance_claim(self, swap_id: str) -> Optional[str]:
+        """Claim the buyer's BTC, then see the claim through.
+
+        The first claim goes out only with at least MAKER_CLAIM_MIN_BLOCKS
+        left before the buyer's refund opens, at the fastest fee rate.
+        While it is unconfirmed it is replaced, every new block, by one
+        paying more. Once it has CLAIM_CONFIRMATIONS confirmations the swap
+        is BTC_CLAIMED. A spend of the contract by anything else is
+        alerted, and outbid while it is unconfirmed. Returns why nothing
+        could be done, or None.
+        """
         swap = self.db.load(swap_id)
-        if not swap or swap.role != SwapRole.MAKER.value:
-            raise Exception('Not a maker swap')
-        if not swap.preimage or not swap.btc_funding_txid:
-            raise Exception('Missing preimage or BTC funding info')
-        if not swap.btc_receive_address:
-            raise Exception(f'Swap {swap_id}: no BTC receive address set')
+        if not swap or swap.role != SwapRole.MAKER.value or swap.state != SwapState.BTC_LOCKED.value:
+            return None
+        extra = self.extras.get(swap_id)
+        if extra.get('btc_claim_lost'):
+            return 'the buyer took the BTC back'
+        tip = await self.btc_monitor.get_block_height()
+        if not tip:
+            return 'no Bitcoin block height'
+        claims = extra.get('btc_claims') or []
+        if not claims:
+            if not swap.btc_receive_address:
+                return 'no BTC payout address on this swap'
+            problem = claim_problem(swap.btc_locktime, tip)
+            if problem:
+                return problem
+            fastest = await self.btc_monitor.get_fast_fee_rate()
+            if not fastest:
+                return 'no Bitcoin fee estimate'
+            await self._send_claim(swap, claims, fastest, tip)
+            return None
+        return await self._watch_claim(swap, extra, claims, tip)
+
+    async def _send_claim(self, swap: SwapData, claims: List[dict], rate: float, tip: int):
+        """Sign and send a claim at ``rate`` sat/vB (capped), replacing any earlier one."""
         value = await self.btc_funding_value(swap)
-        fee_rate = await self.btc_monitor.get_fee_rate()
-        claim_tx = create_claim_tx(
-            funding_txid=swap.btc_funding_txid,
-            funding_vout=swap.btc_funding_vout,
-            funding_amount_sat=value,
-            witness_script=bfh(swap.btc_htlc_script),
-            preimage=bfh(swap.preimage),
-            claim_privkey=bfh(swap.my_privkey),
-            destination_address=swap.btc_receive_address,
-            fee_sat=int(fee_rate * 200),
-            destination_is_btc=True,
-        )
-        raw_hex = claim_tx.serialize()
-        txid = await self.btc_monitor.broadcast_tx(raw_hex)
-        if not txid:
-            raise Exception(f'Failed to broadcast BTC claim tx for swap {swap_id}')
+        preimage, privkey = self.swap_secrets(swap)
+        args = dict(txid=swap.btc_funding_txid, vout=swap.btc_funding_vout, value=value,
+                    witness_script=bfh(swap.btc_htlc_script), preimage=preimage,
+                    privkey=privkey, destination=swap.btc_receive_address)
+        vsize = tx_vsize(build_btc_claim(fee_sat=0, **args).serialize()) + 1
+        fee = min(math.ceil(rate * vsize), int(value * CLAIM_FEE_CAP_SHARE), value - BTC_DUST_SAT)
+        if claims and fee <= claims[-1]['fee']:
+            log.warning('swap %s: the claim fee is at its cap (%d sat); re-sending it',
+                        swap.swap_id[:8], claims[-1]['fee'])
+            await self.btc_monitor.broadcast_tx(claims[-1]['raw'])
+            return
+        tx = build_btc_claim(fee_sat=fee, **args)
+        raw, txid = tx.serialize(), tx.txid()
+        # Recorded before it can go out, so every version is recognised as ours.
+        claims = claims + [{'txid': txid, 'raw': raw, 'fee': fee, 'rate': round(fee / vsize, 2),
+                            'height': tip, 'at': time.time()}]
+        self.extras.update(swap.swap_id, btc_claims=claims)
         swap.btc_claim_txid = txid
-        swap.state = SwapState.BTC_CLAIMED.value
         self.db.save(swap)
-        log.info('swap %s: BTC claimed, txid=%s', swap_id[:8], txid)
-        return raw_hex
+        sent = await self.btc_monitor.broadcast_tx(raw)
+        log.info('swap %s: BTC claim %s %s at %.1f sat/vB (%d sat fee), %d blocks before the '
+                 'buyer can refund%s', swap.swap_id[:8], 'replaced by' if len(claims) > 1 else 'sent',
+                 txid, fee / vsize, fee, swap.btc_locktime - tip, '' if sent else ' (not accepted yet)')
+
+    async def _watch_claim(self, swap: SwapData, extra: dict, claims: List[dict],
+                           tip: int) -> Optional[str]:
+        spend = await self.btc_monitor.get_outspend(swap.btc_funding_txid, swap.btc_funding_vout)
+        if spend is None:
+            return 'mempool.space did not say who spent the BTC contract'
+        ours = {c['txid'] for c in claims}
+        last = claims[-1]
+        status = spend.get('status') or {}
+        spender = spend.get('txid')
+        confirmations = (tip - int(status['block_height']) + 1
+                         if status.get('confirmed') and status.get('block_height') else 0)
+
+        if spend.get('spent') and spender in ours:
+            if confirmations:
+                if extra.get('btc_claim_confirmations') != confirmations:
+                    self.extras.update(swap.swap_id, btc_claim_confirmed=spender,
+                                       btc_claim_confirmations=confirmations)
+                    log.info('swap %s: BTC claim %s has %d confirmation(s)',
+                             swap.swap_id[:8], spender, confirmations)
+                swap.btc_claim_txid = spender
+                if confirmations >= policy.CLAIM_CONFIRMATIONS:
+                    swap.state = SwapState.BTC_CLAIMED.value
+                    log.info('swap %s: claim confirmed; swap done', swap.swap_id[:8])
+                    self.db.save(swap)
+                elif extra.get('btc_claim_confirmed') != spender:
+                    self.db.save(swap)
+            elif tip > last['height']:
+                await self._send_claim(swap, claims, next_claim_rate(
+                    last['rate'], await self.btc_monitor.get_fast_fee_rate()), tip)
+            return None
+
+        if spend.get('spent'):
+            return await self._conflict(swap, extra, claims, spender, confirmations, tip)
+
+        # Nothing spends the contract: our claim fell out of the mempools.
+        if tip > last['height']:
+            await self._send_claim(swap, claims, next_claim_rate(
+                last['rate'], await self.btc_monitor.get_fast_fee_rate()), tip)
+        else:
+            await self.btc_monitor.broadcast_tx(last['raw'])
+        return None
+
+    async def _conflict(self, swap: SwapData, extra: dict, claims: List[dict], spender: str,
+                        confirmations: int, tip: int) -> Optional[str]:
+        """Something other than our claim spends the BTC contract: the
+        buyer's refund, once the refund height is reached."""
+        alerted = list(extra.get('btc_conflicts', []))
+        if spender not in alerted:
+            self.extras.update(swap.swap_id, btc_conflicts=alerted + [spender])
+            self.alert('claim_conflict',
+                       f'Swap {swap.swap_id[:8]}: the BTC contract was spent by {spender}, not by '
+                       f'our claim ({"confirmed" if confirmations else "unconfirmed"}). The buyer '
+                       f'may be refunding the BTC while holding the revealed secret.',
+                       swap=swap.swap_id[:8], txid=spender)
+        if confirmations:
+            swap.error_msg = (f'the BTC contract was spent by {spender}; our claim lost. '
+                              'The MARS is refunded at its timeout unless the buyer claims it first.')
+            self.extras.update(swap.swap_id, btc_claim_lost=spender)
+            self.db.save(swap)
+            self.alert('claim_lost', f'Swap {swap.swap_id[:8]}: {swap.error_msg}',
+                       swap=swap.swap_id[:8], txid=spender)
+            return 'the buyer took the BTC back'
+        # Still unconfirmed: outbid it.
+        conflict_rate = None
+        info = await self.btc_monitor.get_tx_info(spender)
+        if isinstance(info, dict) and info.get('fee') and info.get('weight'):
+            conflict_rate = info['fee'] / (info['weight'] / 4)
+        last = claims[-1]
+        if tip > last['height'] or (conflict_rate and conflict_rate >= last['rate']):
+            await self._send_claim(swap, claims, next_claim_rate(
+                last['rate'], await self.btc_monitor.get_fast_fee_rate(), conflict_rate), tip)
+        return None
 
     # ---------------------------------------------------------------- the MARS lock
 
@@ -384,7 +604,7 @@ class MakerSwapEngine(SwapEngine):
                 funding_vout=o['vout'],
                 funding_amount_sat=value,
                 witness_script=bfh(swap.mars_htlc_script),
-                refund_privkey=bfh(swap.my_privkey),
+                refund_privkey=self.swap_secrets(swap)[1],
                 destination_address=destination,
                 locktime=swap.mars_locktime,
             )
@@ -411,6 +631,13 @@ class MakerSwapEngine(SwapEngine):
             swap.error_msg = 'the MARS lock never reached the network; nothing was locked'
         elif extra.get('mars_refunds'):
             swap.state = SwapState.MARS_REFUNDED.value
+        elif extra.get('btc_claims') and not extra.get('btc_claim_lost'):
+            # The buyer claimed the MARS with the secret from our claim: keep
+            # the swap active so the claim is still pushed until it confirms.
+            if not swap.error_msg:
+                swap.error_msg = 'the buyer claimed the MARS; waiting for our BTC claim to confirm'
+                self.alert('claim_unconfirmed', f'Swap {swap.swap_id[:8]}: {swap.error_msg}',
+                           swap=swap.swap_id[:8])
         else:
             swap.error_msg = 'nothing left to refund: the MARS contract was already spent'
             log.warning('swap %s: %s', swap.swap_id[:8], swap.error_msg)

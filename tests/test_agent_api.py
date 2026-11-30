@@ -430,7 +430,7 @@ def test_protocol_matches_the_swap_code():
     assert p['timelocks']['marscoin_refund_blocks_older_makers'] == htlc.MARS_TIMELOCK_BLOCKS
     assert p['confirmations']['marscoin_lock_before_taker_pays'] == safety.MARS_MIN_CONFIRMATIONS
     assert (p['confirmations']['maker_claim_cutoff_blocks_before_bitcoin_refund']
-            == safety.MAKER_CLAIM_MARGIN_BLOCKS)
+            == policy.MAKER_CLAIM_MIN_BLOCKS >= safety.MAKER_CLAIM_MARGIN_BLOCKS)
     assert p['taker_checks']['bitcoin_window']['min_window_seconds'] == safety.MIN_BTC_WINDOW_SEC
     assert p['taker_checks']['refund_order']['min_gap_seconds'] == safety.MIN_REFUND_GAP_SEC
     assert p['taker_checks']['refund_order']['btc_slow'] == safety.BTC_SLOW

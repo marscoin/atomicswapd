@@ -10,6 +10,7 @@ from typing import Dict, List, Optional
 import aiohttp
 
 from . import __version__, book, policy
+from .alerts import Alerts
 from .config import Config
 from .electrumx import Relay
 from .market import MarketFeed
@@ -91,6 +92,7 @@ class Service:
         self.engine = self.orderbook = self.worker = self.automaker = None
         self.maker_error: Optional[str] = None
         self.maker_started_at: Optional[float] = None
+        self.alerts = Alerts()
 
     # ------------------------------------------------------------ events
 
@@ -161,7 +163,8 @@ class Service:
         if self.cfg.mode == 'live':
             check_btc_address(self.cfg.maker.btc_receive_address)
         os.makedirs(self.cfg.swaps_dir, exist_ok=True)
-        self.engine = MakerSwapEngine(self.node.wallet, self.node.network, self.cfg.swaps_dir)
+        self.engine = MakerSwapEngine(self.node.wallet, self.node.network, self.cfg.swaps_dir,
+                                      alert=self.alerts)
         self.orderbook = OrderBook()
         # The worker always runs: swaps already in progress must be
         # finished or refunded even in watch mode.
@@ -251,6 +254,7 @@ class Service:
                'reserve_percent': self.cfg.maker.reserve_percent,
                'fee_percent': self.cfg.maker.fee_percent,
                'max_pending_per_taker': self.cfg.maker.max_pending_per_taker,
+               'alerts': self.alerts.recent(),
                'balance': None, 'offers': [], 'swaps': [], 'plan': []}
         if not self.engine:
             return out
@@ -354,6 +358,8 @@ class Service:
                 if oid not in self.taken:
                     self.event('offer_gone', f'Offer {oid[:8]} withdrawn or expired', offer=oid[:12])
             self.offers = merged
+            for a in self.alerts.take_new():
+                self.event('alert', a['text'], alert=a['kind'])
             await self._poll_acceptances()
             if self.automaker:
                 # Swap state belongs to Electrum's loop; change it there.

@@ -191,3 +191,134 @@ def test_a_lock_that_never_went_out_frees_its_coins_at_the_timeout(engine, cfg, 
     s = engine.get_swap(swap.swap_id)
     assert s.state == 'failed' and 'never reached' in s.error_msg
     assert signer[0] not in engine.wallet.local
+
+
+# ---------------------------------------------------------------- H1: claim timing
+
+from atomicswapd import engine as engine_mod, policy          # noqa: E402
+from swapfakes import BTC_HEIGHT, MARS_HEIGHT, raw_tx, tx_vsize, witness_items  # noqa: E402
+from electrum_mars.transaction import Transaction             # noqa: E402
+
+
+def locked(engine, blocks_left=20, btc=500_000, value=None, **kw):
+    """A swap whose BTC lock has confirmed, ``blocks_left`` before the buyer's refund."""
+    swap = maker_swap(state='mars_locked', btc=btc, btc_locktime=BTC_HEIGHT + blocks_left, **kw)
+    engine.db.save(swap)
+    engine.btc_monitor.fund(swap.btc_htlc_address, value or btc)
+    run(engine.record_btc_funding(swap.swap_id, run(engine.btc_monitor.check_htlc_funded(
+        swap.btc_htlc_address, btc))))
+    return engine.get_swap(swap.swap_id)
+
+
+def claims(engine, swap):
+    return engine.extras.get(swap.swap_id).get('btc_claims') or []
+
+
+def test_no_claim_with_fewer_than_12_blocks_left(engine, cfg):
+    w = worker_for(engine, cfg)
+    late = locked(engine, blocks_left=11)
+    run(w._advance_maker(late))
+    assert engine.btc_monitor.broadcasts == [] and claims(engine, late) == []
+    on_time = locked(engine, blocks_left=12)
+    run(w._advance_maker(on_time))
+    assert len(claims(engine, on_time)) == 1
+
+
+def test_acceptances_need_16_blocks(engine, cfg):
+    w = worker_for(engine, cfg)
+    swap = maker_swap(state='created', mars_locktime=MARS_HEIGHT + 480)
+    ok = w._acceptance_problem(swap, {'btc_locktime': BTC_HEIGHT + 16}, BTC_HEIGHT, MARS_HEIGHT)
+    short = w._acceptance_problem(swap, {'btc_locktime': BTC_HEIGHT + 15}, BTC_HEIGHT, MARS_HEIGHT)
+    assert ok is None
+    assert short and '15 Bitcoin blocks' in short
+
+
+def test_claim_pays_the_fastest_fee_and_signals_rbf(engine, cfg):
+    engine.btc_monitor.fast = 40
+    swap = locked(engine)
+    run(worker_for(engine, cfg)._advance_maker(swap))
+    raw = engine.btc_monitor.broadcasts[-1]
+    tx = Transaction(raw)
+    assert tx.inputs()[0].nsequence == 0xfffffffd
+    fee = 500_000 - tx.outputs()[0].value
+    assert 40 <= fee / tx_vsize(raw) <= 41
+    assert witness_items(raw)[1] == bfh(swap.preimage)
+    assert signature_valid(raw, 0, 500_000, bfh(swap.btc_htlc_script), bfh(swap.my_pubkey))
+    # Not done: the swap waits for the claim to confirm.
+    assert engine.get_swap(swap.swap_id).state == 'btc_locked'
+
+
+def test_claim_fee_rises_every_block_until_it_confirms(engine, cfg):
+    btc, w = engine.btc_monitor, worker_for(engine, cfg)
+    swap = locked(engine)
+    run(w._advance_maker(swap))
+    run(w._advance_maker(swap))                 # same block: nothing new
+    assert len(claims(engine, swap)) == 1
+    btc.mine()                                  # a block without our claim
+    run(w._advance_maker(swap))
+    c = claims(engine, swap)
+    assert len(c) == 2 and c[1]['fee'] >= c[0]['fee'] * 1.25
+    assert {Transaction(x['raw']).inputs()[0].prevout.txid.hex() for x in c} == {swap.btc_funding_txid}
+    assert btc.spends[(swap.btc_funding_txid, 0)] == c[1]['txid']   # replaced
+    btc.mine(c[1]['txid'])
+    for _ in range(5):
+        run(w._advance_maker(engine.get_swap(swap.swap_id)))
+        assert engine.get_swap(swap.swap_id).state == 'btc_locked'
+        btc.mine()
+    run(w._advance_maker(engine.get_swap(swap.swap_id)))     # 6 confirmations
+    done = engine.get_swap(swap.swap_id)
+    assert done.state == 'btc_claimed' and done.btc_claim_txid == c[1]['txid']
+    assert len(claims(engine, swap)) == 2
+
+
+def test_claim_fee_is_capped_at_half_the_amount(engine, cfg):
+    btc = engine.btc_monitor
+    btc.fast = 2_000
+    swap = locked(engine, btc=200_000)
+    w = worker_for(engine, cfg)
+    for _ in range(3):
+        run(w._advance_maker(swap))
+        btc.mine()
+    assert max(c['fee'] for c in claims(engine, swap)) <= 100_000
+
+
+def test_a_conflicting_spend_is_alerted_and_outbid(engine, cfg):
+    raised = []
+    engine.alert = lambda kind, text, **kw: raised.append(kind)
+    btc, w = engine.btc_monitor, worker_for(engine, cfg)
+    swap = locked(engine, blocks_left=13)
+    run(w._advance_maker(swap))
+    ours = claims(engine, swap)[0]
+    # The buyer's refund replaces our claim, paying more.
+    refund = raw_tx([(400_000, b'\x00\x14' + bytes(20))], inputs=[(swap.btc_funding_txid, 0)])
+    refund_id = btc.add(refund, fee=100_000)
+    run(w._advance_maker(swap))
+    assert raised == ['claim_conflict']
+    c = claims(engine, swap)
+    assert len(c) == 2 and c[1]['rate'] > 100_000 / tx_vsize(refund) > ours['rate']
+    assert btc.spends[(swap.btc_funding_txid, 0)] == c[1]['txid']
+    # Replaced again by the refund, which then confirms: we lost the BTC.
+    btc.add(refund)
+    btc.mine(refund_id)
+    run(w._advance_maker(engine.get_swap(swap.swap_id)))
+    s = engine.get_swap(swap.swap_id)
+    assert raised == ['claim_conflict', 'claim_lost']
+    assert s.state == 'btc_locked' and 'claim lost' in s.error_msg
+    sent = len(btc.broadcasts)
+    run(w._advance_maker(s))
+    assert len(btc.broadcasts) == sent       # no more claims
+
+
+def test_mars_is_not_taken_back_once_our_claim_confirmed(engine, cfg):
+    btc, net, w = engine.btc_monitor, engine.network, worker_for(engine, cfg)
+    swap = locked(engine)
+    lock = net.fund(swap.mars_htlc_address, swap.mars_amount_sat, height=1)
+    s = engine.get_swap(swap.swap_id)
+    s.mars_funding_txid = lock
+    engine.db.save(s)
+    run(w._advance_maker(s))
+    btc.mine(claims(engine, swap)[0]['txid'])
+    net.height = swap.mars_locktime                 # the MARS timeout, claim 1 deep
+    run(w._tick())
+    assert net.broadcasts == []                     # no MARS refund
+    assert engine.get_swap(swap.swap_id).state == 'btc_locked'

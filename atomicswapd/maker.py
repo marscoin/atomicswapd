@@ -33,6 +33,7 @@ from electrum_mars.plugins.atomic_swap.swap_engine import (
 from electrum_mars.plugins.atomic_swap.swap_worker import SwapWorker
 
 from . import policy
+from .alerts import log_only
 from .config import Config, ConfigError
 
 log = logging.getLogger(__name__)
@@ -262,19 +263,58 @@ class CappedAutoMaker(AutoMaker):
 
 
 class GuardedSwapWorker(SwapWorker):
-    """The Electrum-Mars swap worker, refusing buyers who already have a
-    swap in progress with us."""
+    """The Electrum-Mars swap worker with the maker's rules: it refuses
+    buyers who already have a swap in progress with us, and acceptances
+    that leave too little time; it claims the BTC early and sees the claim
+    through (MakerSwapEngine.advance_claim)."""
 
     def __init__(self, engine: SwapEngine, cfg: Config, password: Optional[str]):
         super().__init__(engine, password_getter=lambda: password)
         self.cfg = cfg
         self.tags = TakerTags(os.path.join(cfg.swaps_dir, 'taker_tags.json'))
         self._busy_logged = set()
+        self._claim_logged = {}
 
     async def _advance_maker(self, swap: SwapData):
         if swap.state == SwapState.MARS_LOCKED.value:
             return await self._advance_mars_locked(swap)
+        if swap.state == SwapState.BTC_LOCKED.value:
+            return await self._advance_btc_locked(swap)
         return await super()._advance_maker(swap)
+
+    def _acceptance_problem(self, swap: SwapData, acceptance: dict,
+                            btc_height: int, mars_height: int) -> Optional[str]:
+        problem = SwapWorker._acceptance_problem(swap, acceptance, btc_height, mars_height)
+        if problem:
+            return problem
+        left = acceptance['btc_locktime'] - btc_height
+        if left < policy.MIN_ACCEPT_BLOCKS:
+            return (f'only {left} Bitcoin blocks before the buyer can refund '
+                    f'(need {policy.MIN_ACCEPT_BLOCKS})')
+        return None
+
+    async def _advance_btc_locked(self, swap: SwapData):
+        """Claim the BTC, raise the claim's fee each block, watch it confirm."""
+        self._in_flight.add(swap.swap_id)
+        try:
+            problem = await self.engine.advance_claim(swap.swap_id)
+        finally:
+            self._in_flight.discard(swap.swap_id)
+        if problem and self._claim_logged.get(swap.swap_id) != problem:
+            self._claim_logged[swap.swap_id] = problem
+            log.warning('swap %s: not claiming the BTC: %s', swap.swap_id[:8], problem)
+
+    async def _handle_expired(self, swap: SwapData):
+        """The MARS timeout is reached. A claim already sent is still seen
+        through, and once our claim has confirmed the MARS is the buyer's:
+        it is never taken back. Otherwise refund the MARS."""
+        if swap.role == SwapRole.MAKER.value and swap.state == SwapState.BTC_LOCKED.value:
+            extra = self.engine.extras.get(swap.swap_id)
+            if extra.get('btc_claims') and not extra.get('btc_claim_lost'):
+                await self._advance_btc_locked(swap)
+                if self.engine.extras.get(swap.swap_id).get('btc_claim_confirmed'):
+                    return
+        return await super()._handle_expired(swap)
 
     async def _advance_mars_locked(self, swap: SwapData):
         """MARS is locked: make sure the lock is out (re-sending the saved
