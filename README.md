@@ -24,7 +24,7 @@ Either both sides happen or neither does. The shorter Bitcoin refund protects th
 ## What the daemon does
 
 - Runs an Electrum-Mars wallet without a GUI and drives its swap engine: posting offers, locking MARS, claiming BTC, refunding stalled swaps.
-- Watches Bitcoin through mempool.space's public API, so no Bitcoin node is needed. A second source checked before each claim is planned.
+- Watches Bitcoin through mempool.space's public API, so no Bitcoin node is needed, and broadcasts claims through both mempool.space and Blockstream. A second source checked before each claim is planned.
 - Publishes a read-only JSON API and a public dashboard: the live order book, inventory, and every completed swap with links to both transactions, plus success and refund rates.
 - Planned: a chat agent that answers questions about the market and explains why a swap is waiting. **The public agent will be read-only.** It cannot change limits or touch the wallet.
 
@@ -33,11 +33,14 @@ Either both sides happen or neither does. The shorter Bitcoin refund protects th
 These are requirements, not settings:
 
 - **Maker locks first, always.** The maker locks MARS only after seeing a valid acceptance, and claims BTC only after the buyer's lockbox is funded. If a Bitcoin API is down or lies, the worst case is a stalled swap and a refund. Swapping the order (buyer locks first) would let a lying API cost the maker real MARS, so it stays this way while there's no Bitcoin node.
-- **No late claims.** The maker never claims BTC within 3 blocks of the buyer's refund.
+- **No late locks, no late claims.** The maker locks MARS only for acceptances with at least 16 Bitcoin blocks left before the buyer's refund opens, and claims the BTC only with at least 12 left. The claim pays the fastest fee, signals replace-by-fee and is replaced with a higher fee every block until it confirms (it pays your payout address, so CPFP is impossible). A swap counts as done only once the claim has 6 confirmations; a competing spend of the Bitcoin contract raises an alert.
+- **One lock per swap.** The MARS lock is signed and saved before it is broadcast, and only that same transaction is ever re-sent. Nothing is funded where the contract address already holds coins, and a refund takes back every output at the address. Every claim and refund signs the amount really in the contract.
 - **Bounded exposure.**
-  - At most 30% of inventory locked in pending swaps at once.
-  - One pending swap per buyer (per ElectrumX client tag).
+  - At most 30% of inventory locked in pending swaps at once, and the daily limit, both checked again right before each lock.
+  - One pending swap per buyer (per ElectrumX client tag), and one lock not yet paid for; buyers on relays without tags share one allowance. An unpaid lock is reported to the relays as soon as the buyer's pay window closes.
+  - Acceptances are read only from the relays in the configuration, and only if they arrived before the offer expired.
   - Small offers by default, with bigger limits for buyers who have completed swaps before.
+- **Alerts.** Anything the operator must act on (a competing spend of a claim, a lost claim, a changed payout address) is logged at CRITICAL, shown in the activity feed and listed under `maker.alerts` in `/api/snapshot`.
 - **Prices from sources that agree.** Offers are priced from price.marscoin.org (over mempool.space's BTC price), CoinGecko and CoinPaprika, and only while at least two of them are fresh and within 15% of each other. After the price moves more than 10% within 15 minutes, offers pause for 30 minutes. While paused, posted offers are withdrawn; `.market.problem` says why. An optional floor (`floor_sats_per_mars`) is never undercut.
 - **Only offers worth claiming.** An offer whose Bitcoin claim would cost more than 20% of its BTC amount at the current fastest fee (`max_claim_fee_percent`) is not posted, and is withdrawn if fees rise. Small offers stay up while fees are low.
 - **No raw IP addresses.** Abuse limits use the keyed client tags the relay servers provide.
