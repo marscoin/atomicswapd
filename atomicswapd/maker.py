@@ -43,7 +43,6 @@ from electrum_mars.plugins.atomic_swap.swap_engine import (
 from electrum_mars.plugins.atomic_swap.swap_worker import SwapWorker
 
 from . import policy
-from .alerts import log_only
 from .config import Config, ConfigError
 
 log = logging.getLogger(__name__)

@@ -212,7 +212,6 @@ class FakeBtc:
         self.broadcasts.append(raw)
         if self.refuse or self.down:
             return None
-        txid = txid_of(raw)
         for txin in Transaction(raw).inputs():
             old = self.spends.get((txin.prevout.txid.hex(), txin.prevout.out_idx))
             if old in self.confirmed:

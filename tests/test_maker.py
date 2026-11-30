@@ -7,7 +7,6 @@ import pytest
 from electrum_mars.plugins.atomic_swap.automaker import AutoMaker
 from electrum_mars.plugins.atomic_swap.orderbook import OrderBook, SwapOffer
 from electrum_mars.plugins.atomic_swap.swap_engine import SwapData
-from electrum_mars.plugins.atomic_swap.swap_worker import SwapWorker
 
 from atomicswapd import maker, policy
 from atomicswapd.config import Config, ConfigError, Maker

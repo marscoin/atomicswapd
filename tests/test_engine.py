@@ -9,7 +9,7 @@ from electrum_mars.plugins.atomic_swap.swap_engine import SwapEngine
 from electrum_mars.util import bfh
 
 from atomicswapd.config import Config, Maker
-from atomicswapd.engine import MakerSwapEngine, SwapKeys
+from atomicswapd.engine import MakerSwapEngine
 from atomicswapd.maker import GuardedSwapWorker
 
 from swapfakes import (COIN, FakeBtc, FakeNetwork, FakeWallet, maker_swap,
@@ -201,7 +201,6 @@ def test_a_lock_that_never_went_out_frees_its_coins_at_the_timeout(engine, cfg, 
 
 # ---------------------------------------------------------------- H1: claim timing
 
-from atomicswapd import engine as engine_mod, policy          # noqa: E402
 from swapfakes import BTC_HEIGHT, MARS_HEIGHT, raw_tx, tx_vsize, witness_items  # noqa: E402
 from electrum_mars.transaction import Transaction             # noqa: E402
 
