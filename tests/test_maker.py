@@ -31,6 +31,7 @@ class FakeEngine:
         self.wallet = SimpleNamespace(get_balance=lambda: (confirmed * COIN, 0, 0),
                                       get_receiving_address=lambda: 'MmineAddress')
         self.db = SimpleNamespace(save=lambda s: None)
+        self.extras = SimpleNamespace(get=lambda swap_id: {})
 
     def get_all_swaps(self):
         return list(self.swaps)
@@ -160,7 +161,7 @@ def test_one_pending_swap_per_buyer(tmp_path, monkeypatch):
     async def acceptance_from(tag):
         async def fake(self, s):
             return {'taker_pubkey': '03cc', 'taker_tag': tag}
-        monkeypatch.setattr(SwapWorker, '_check_for_acceptance', fake)
+        monkeypatch.setattr(maker.GuardedSwapWorker, '_query_acceptance', fake)
         return await worker._check_for_acceptance(engine.swaps[1])
 
     assert asyncio.run(acceptance_from('tag-A')) is None

@@ -6,9 +6,12 @@ maker needs on top:
 
 * an exposure cap: MARS locked in pending swaps plus MARS on offer stays
   under a share of inventory, so even if every offer were taken at once
-  the exposure is bounded;
+  the exposure is bounded; the cap and the daily limit are checked again
+  right before any MARS is locked;
 * a daily limit computed from the real swap history;
 * at most N swaps in progress per buyer (relay client tag);
+* acceptances read only from the configured relays, and only if they
+  came in before the offer expired;
 * prices only from fresh market data, never a fallback;
 * no competing against its own earlier offers;
 * expiring superseded offers so they stop being polled, and deleting them
@@ -21,9 +24,10 @@ import asyncio
 import json
 import logging
 import os
+import socket
 import sqlite3
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from electrum_mars.atomic_swap_htlc import btc_address_to_scriptpubkey
 from electrum_mars.plugins.atomic_swap.automaker import AutoMaker
@@ -41,6 +45,8 @@ log = logging.getLogger(__name__)
 DAY = 24 * 3600
 EXPIRE_GRACE_SEC = 600
 PRUNE_AFTER_SEC = 3600       # expired offers with no buyer are deleted after this
+ACCEPT_GRACE_SEC = 60        # clock difference allowed between a relay and us
+RELAY_RESOLVE_SEC = 3600
 
 # A maker swap in these states has MARS committed to a buyer.
 COMMITTED = (SwapState.MARS_LOCKED.value, SwapState.BTC_LOCKED.value)
@@ -86,6 +92,55 @@ def stale_offers(swaps: List[SwapData], offer_seconds: float, now: float) -> Lis
     return [s for s in swaps
             if s.role == SwapRole.MAKER.value and s.state == SwapState.CREATED.value
             and not s.peer_pubkey and s.created_at < cutoff]
+
+
+def exposure_problem(swap: SwapData, swaps: List[SwapData], confirmed_sat: int,
+                     cap_percent: float, daily_limit_sat: int, now: float) -> Optional[str]:
+    """Why locking ``swap``'s MARS now would break the exposure cap or the
+    daily limit, or None. Counts every other swap with MARS committed."""
+    others = [s for s in swaps if s.swap_id != swap.swap_id]
+    locked = locked_sat(others)
+    inventory = confirmed_sat + locked
+    amount = swap.mars_amount_sat
+    if locked + amount > inventory * cap_percent / 100:
+        return (f'locking {amount / policy.COIN:,.0f} MARS would put '
+                f'{(locked + amount) / policy.COIN:,.0f} of {inventory / policy.COIN:,.0f} MARS '
+                f'in swaps (cap {cap_percent:g}%)')
+    sold = sold_today_sat(others, now)
+    if sold + amount > daily_limit_sat:
+        return (f'locking {amount / policy.COIN:,.0f} MARS would pass the daily limit '
+                f'({sold / policy.COIN:,.0f} of {daily_limit_sat / policy.COIN:,.0f} MARS used)')
+    return None
+
+
+class RelayAllowlist:
+    """The configured relays: by name, and by the addresses those names
+    resolve to (Electrum-Mars's built-in server list names relays by IP)."""
+
+    def __init__(self, servers, resolver=None):
+        self.servers = [(s.host, int(s.port)) for s in servers]
+        self.resolver = resolver or self._getaddrinfo
+        self._ips: Dict[Tuple[str, int], set] = {}
+        self._at = 0.0
+
+    @staticmethod
+    async def _getaddrinfo(host: str, port: int) -> List[str]:
+        infos = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), 10)
+        return [info[4][0] for info in infos]
+
+    async def allowed(self) -> set:
+        if time.time() - self._at > RELAY_RESOLVE_SEC:
+            self._at = time.time()
+            for host, port in self.servers:
+                try:
+                    self._ips[(host, port)] = set(await self.resolver(host, port))
+                except Exception as e:
+                    log.debug('could not resolve relay %s: %s', host, e)   # keep the old ones
+        out = set(self.servers)
+        for (host, port), ips in self._ips.items():
+            out.update((ip, port) for ip in ips)
+        return out
 
 
 class TakerTags:
@@ -268,12 +323,17 @@ class GuardedSwapWorker(SwapWorker):
     that leave too little time; it claims the BTC early and sees the claim
     through (MakerSwapEngine.advance_claim)."""
 
-    def __init__(self, engine: SwapEngine, cfg: Config, password: Optional[str]):
+    def __init__(self, engine: SwapEngine, cfg: Config, password: Optional[str],
+                 relays: Optional[RelayAllowlist] = None):
         super().__init__(engine, password_getter=lambda: password)
         self.cfg = cfg
         self.tags = TakerTags(os.path.join(cfg.swaps_dir, 'taker_tags.json'))
+        self.relays = relays or RelayAllowlist(cfg.servers)
         self._busy_logged = set()
         self._claim_logged = {}
+        self._first_seen: Dict[str, float] = {}
+        # Checked by the engine right before it signs a MARS lock.
+        engine.funding_guard = self._funding_problem
 
     async def _advance_maker(self, swap: SwapData):
         if swap.state == SwapState.MARS_LOCKED.value:
@@ -331,9 +391,81 @@ class GuardedSwapWorker(SwapWorker):
         if found:
             await self.engine.record_btc_funding(swap.swap_id, found)
 
+    def _refuse_once(self, swap: SwapData, reason: str):
+        if swap.swap_id not in self._busy_logged:
+            self._busy_logged.add(swap.swap_id)
+            log.warning('offer %s: not locking MARS: %s', swap.swap_id[:8], reason)
+
+    def _exposure_problem(self, swap: SwapData) -> Optional[str]:
+        m = self.cfg.maker
+        return exposure_problem(swap, self.engine.get_all_swaps(),
+                                self.engine.wallet.get_balance()[0], m.inventory_cap_percent,
+                                int(m.daily_limit_mars * policy.COIN), time.time())
+
+    async def _funding_problem(self, swap: SwapData) -> Tuple[Optional[str], bool]:
+        """Right before MARS is locked: (reason not to, whether that is final).
+
+        Checks the exposure cap and the daily limit against every swap as it
+        is now, and that the buyer still has time to pay. Final refusals
+        fail the swap, so it stops counting as committed.
+        """
+        problem = self._exposure_problem(swap)
+        if problem:
+            return problem, True
+        btc_height = await self.engine.btc_monitor.get_block_height()
+        mars_height = self.engine.network.get_local_height() if self.engine.network else 0
+        if not btc_height or not mars_height:
+            return 'no block heights to check the timing', False
+        problem = self._acceptance_problem(swap, {'btc_locktime': swap.btc_locktime},
+                                           btc_height, mars_height)
+        return problem, bool(problem)
+
+    def _offer_expires_at(self, swap: SwapData) -> float:
+        extra = self.engine.extras.get(swap.swap_id)
+        return extra.get('offer_expires_at') or swap.created_at + self.cfg.maker.offer_minutes * 60
+
+    async def _query_acceptance(self, swap: SwapData) -> Optional[dict]:
+        """The acceptance for this offer on one of the configured relays.
+
+        Electrum-Mars asks every server the wallet is connected to,
+        including peers found through server.peers.subscribe; an acceptance
+        from a server the operator did not choose is never acted on.
+        """
+        network = self.engine.network
+        if network is None:
+            return None
+        allowed = await self.relays.allowed()
+        with network.interfaces_lock:
+            interfaces = [i for i in network.interfaces.values()
+                          if (str(i.server.host), int(i.server.port)) in allowed]
+
+        async def ask(iface):
+            try:
+                result = await iface.session.send_request(
+                    'atomicswap.get_acceptance', [swap.swap_id], timeout=15)
+                return result if isinstance(result, dict) else None
+            except Exception:
+                return None
+        for result in await asyncio.gather(*(ask(i) for i in interfaces)):
+            if result:
+                return result
+        return None
+
     async def _check_for_acceptance(self, swap: SwapData) -> Optional[dict]:
-        acceptance = await super()._check_for_acceptance(swap)
+        acceptance = await self._query_acceptance(swap)
         if not acceptance:
+            return None
+        now = time.time()
+        first_seen = self._first_seen.setdefault(swap.swap_id, now)
+        accepted_at = acceptance.get('accepted_at')
+        arrived = (accepted_at if isinstance(accepted_at, (int, float))
+                   and not isinstance(accepted_at, bool) else first_seen)
+        if arrived > self._offer_expires_at(swap) + ACCEPT_GRACE_SEC:
+            self._refuse_once(swap, 'the acceptance came in after the offer expired')
+            return None
+        problem = self._exposure_problem(swap)
+        if problem:
+            self._refuse_once(swap, problem)
             return None
         tag = acceptance.get('taker_tag')
         if tag:

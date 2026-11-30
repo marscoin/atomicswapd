@@ -31,8 +31,13 @@ def engine(cfg):
     return e
 
 
-def worker_for(engine, cfg):
-    return GuardedSwapWorker(engine, cfg, None)
+async def no_dns(host, port):
+    return []
+
+
+def worker_for(engine, cfg, resolver=no_dns):
+    from atomicswapd.maker import RelayAllowlist
+    return GuardedSwapWorker(engine, cfg, None, relays=RelayAllowlist(cfg.servers, resolver))
 
 
 # ---------------------------------------------------------------- C3: sign the real amount
@@ -322,3 +327,73 @@ def test_mars_is_not_taken_back_once_our_claim_confirmed(engine, cfg):
     run(w._tick())
     assert net.broadcasts == []                     # no MARS refund
     assert engine.get_swap(swap.swap_id).state == 'btc_locked'
+
+
+# ---------------------------------------------------------------- M2: exposure, relays, expiry
+
+def test_the_exposure_cap_holds_right_before_funding(engine, cfg, signer):
+    """Two acceptances that each passed alone must not both lock MARS."""
+    engine.wallet.confirmed = 10_000 * COIN
+    a, b = accepted(engine, mars=2_500 * COIN), accepted(engine, mars=2_500 * COIN)
+    run(worker_for(engine, cfg)._tick())
+    states = sorted(engine.get_swap(s.swap_id).state for s in (a, b))
+    assert states == ['failed', 'mars_locked'] and len(signer) == 1
+    failed = next(engine.get_swap(s.swap_id) for s in (a, b)
+                  if engine.get_swap(s.swap_id).state == 'failed')
+    assert 'cap 30%' in failed.error_msg
+
+
+def test_the_daily_limit_holds_right_before_funding(engine, cfg, signer):
+    cfg.maker.daily_limit_mars = 3_000
+    earlier = maker_swap(state='btc_claimed', mars=2_000 * COIN, mars_funding_txid='aa' * 32)
+    engine.db.save(earlier)
+    late = accepted(engine, mars=1_500 * COIN)
+    run(worker_for(engine, cfg)._tick())
+    s = engine.get_swap(late.swap_id)
+    assert s.state == 'failed' and 'daily limit' in s.error_msg and signer == []
+
+
+def test_no_lock_once_the_buyer_could_no_longer_pay_in_time(engine, cfg, signer):
+    swap = accepted(engine, btc_locktime=BTC_HEIGHT + 15)
+    run(worker_for(engine, cfg)._tick())
+    assert engine.get_swap(swap.swap_id).state == 'failed' and signer == []
+
+
+def offer(engine, cfg):
+    swap = maker_swap(state='created', peer_pubkey=None)
+    engine.db.save(swap)
+    engine.extras.update(swap.swap_id, offer_expires_at=swap.created_at + 900)
+    return engine.get_swap(swap.swap_id)
+
+
+def test_acceptances_only_from_the_configured_relays(engine, cfg):
+    swap = offer(engine, cfg)
+    peer = engine.network.add_interface('203.0.113.9')        # found through peer discovery
+    peer.acceptances[swap.swap_id] = {'taker_pubkey': '02' + '11' * 32, 'taker_tag': 'x'}
+    w = worker_for(engine, cfg)
+    assert run(w._check_for_acceptance(swap)) is None
+
+    async def dns(host, port):
+        return ['161.35.136.251'] if host == 'electrum.marscoin.org' else []
+    by_ip = engine.network.add_interface('161.35.136.251')    # Electrum-Mars names it by IP
+    by_ip.acceptances[swap.swap_id] = {'taker_pubkey': '02' + '22' * 32, 'taker_tag': 'y'}
+    got = run(worker_for(engine, cfg, dns)._check_for_acceptance(swap))
+    assert got['taker_pubkey'] == '02' + '22' * 32
+
+
+def test_acceptances_after_the_offer_expired_are_refused(engine, cfg):
+    swap = offer(engine, cfg)
+    expires = swap.created_at + 900
+    relay = engine.network.interface
+    relay.acceptances[swap.swap_id] = {'taker_pubkey': '02' + '11' * 32, 'accepted_at': expires + 120}
+    assert run(worker_for(engine, cfg)._check_for_acceptance(swap)) is None
+    relay.acceptances[swap.swap_id]['accepted_at'] = expires - 10
+    assert run(worker_for(engine, cfg)._check_for_acceptance(swap)) is not None
+
+
+def test_an_acceptance_without_a_time_counts_from_when_we_first_saw_it(engine, cfg, monkeypatch):
+    from atomicswapd import maker as maker_mod
+    swap = offer(engine, cfg)
+    engine.network.interface.acceptances[swap.swap_id] = {'taker_pubkey': '02' + '11' * 32}
+    monkeypatch.setattr(maker_mod.time, 'time', lambda: swap.created_at + 900 + 300)
+    assert run(worker_for(engine, cfg)._check_for_acceptance(swap)) is None

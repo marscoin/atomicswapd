@@ -164,7 +164,8 @@ class Service:
             check_btc_address(self.cfg.maker.btc_receive_address)
         os.makedirs(self.cfg.swaps_dir, exist_ok=True)
         self.engine = MakerSwapEngine(self.node.wallet, self.node.network, self.cfg.swaps_dir,
-                                      alert=self.alerts)
+                                      alert=self.alerts,
+                                      offer_seconds=self.cfg.maker.offer_minutes * 60)
         self.orderbook = OrderBook()
         # The worker always runs: swaps already in progress must be
         # finished or refunded even in watch mode.

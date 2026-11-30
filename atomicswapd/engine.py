@@ -228,11 +228,27 @@ class MakerBtcMonitor(BtcMonitor):
 class MakerSwapEngine(SwapEngine):
     """Electrum-Mars's swap engine with the maker's rules on top."""
 
-    def __init__(self, wallet, network, data_dir: str, *, alert: Callable = log_only):
+    def __init__(self, wallet, network, data_dir: str, *, alert: Callable = log_only,
+                 offer_seconds: Optional[float] = None):
         super().__init__(wallet, network, data_dir)
         self.btc_monitor = MakerBtcMonitor()
         self.extras = SwapExtras(self.db.db_path)
         self.alert = alert
+        self.offer_seconds = offer_seconds
+        # async (swap) -> (problem, final): the worker's limits, checked
+        # right before a MARS lock is signed.
+        self.funding_guard = None
+
+    def create_maker_swap(self, mars_amount_sat: int, btc_amount_sat: int,
+                          current_mars_height: int,
+                          btc_receive_address: Optional[str] = None) -> SwapData:
+        swap = super().create_maker_swap(mars_amount_sat, btc_amount_sat,
+                                         current_mars_height, btc_receive_address)
+        if self.offer_seconds:
+            # When the offer posted with this swap expires (the Auto-Maker
+            # sets the same lifetime); later acceptances are refused.
+            self.extras.update(swap.swap_id, offer_expires_at=swap.created_at + self.offer_seconds)
+        return swap
 
     def swap_secrets(self, swap: SwapData):
         """(preimage, private key) of a maker swap."""
@@ -518,6 +534,14 @@ class MakerSwapEngine(SwapEngine):
         if swap.mars_funding_txid:
             await self.broadcast_funding(swap)
             return swap.mars_funding_txid
+        if self.funding_guard is not None:
+            problem, final = await self.funding_guard(swap)
+            if problem:
+                if final:
+                    swap.state = SwapState.FAILED.value
+                    swap.error_msg = f'MARS not locked: {problem}'
+                    self.db.save(swap)
+                raise Exception(f'swap {swap_id[:8]}: not locking MARS: {problem}')
 
         address = swap.mars_htlc_address
         existing = await self.lockbox_outputs(address) or self._wallet_paid(address)
