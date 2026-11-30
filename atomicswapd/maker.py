@@ -277,8 +277,13 @@ class GuardedSwapWorker(SwapWorker):
         return await super()._advance_maker(swap)
 
     async def _advance_mars_locked(self, swap: SwapData):
-        """MARS is locked: wait for the buyer's BTC lock to confirm, then
-        record it with the amount really locked (what the claim signs)."""
+        """MARS is locked: make sure the lock is out (re-sending the saved
+        transaction if needed), wait for the buyer's BTC lock to confirm,
+        then record it with the amount really locked (what the claim signs)."""
+        try:
+            await self.engine.broadcast_funding(swap)
+        except Exception as e:
+            log.warning('swap %s: MARS lock not broadcast yet: %s', swap.swap_id[:8], e)
         if not swap.btc_htlc_address:
             return
         found = await self.engine.btc_monitor.check_htlc_funded(

@@ -4,7 +4,11 @@ The protocol is Electrum-Mars's own (electrum_mars/plugins/atomic_swap).
 This subclass changes how the maker side handles money:
 
 * every transaction signs the amount really in the contract it spends,
-  read from the funding transaction itself, never the offer's amount.
+  read from the funding transaction itself, never the offer's amount;
+* MARS is locked at most once per swap: the funding transaction is
+  signed and saved before it is broadcast, only that same transaction is
+  ever re-sent, nothing is funded where a lock already exists, and a
+  refund takes back every output at the contract address.
 
 What the maker needs to remember beyond Electrum-Mars's SwapData lives in
 its own table of the same database file, so one backup covers both.
@@ -14,9 +18,10 @@ import contextlib
 import json
 import logging
 import sqlite3
-from typing import Optional
+from typing import List, Optional
 
-from electrum_mars.atomic_swap_htlc import create_claim_tx, create_refund_tx
+from electrum_mars import bitcoin
+from electrum_mars.atomic_swap_htlc import create_claim_tx, create_funding_tx, create_refund_tx
 from electrum_mars.btc_monitor import BtcMonitor
 from electrum_mars.crypto import sha256
 from electrum_mars.plugins.atomic_swap.swap_engine import (
@@ -25,6 +30,9 @@ from electrum_mars.transaction import Transaction
 from electrum_mars.util import bfh
 
 log = logging.getLogger(__name__)
+
+MARS_REFUND_FEE_SAT = 100_000     # what create_refund_tx pays
+MARS_DUST_SAT = 546
 
 
 def p2wsh_script(witness_script: bytes) -> bytes:
@@ -210,23 +218,202 @@ class MakerSwapEngine(SwapEngine):
         log.info('swap %s: BTC claimed, txid=%s', swap_id[:8], txid)
         return raw_hex
 
-    async def refund_mars_htlc(self, swap_id: str, password=None) -> str:
-        """Refund our MARS lock after its timeout, signing the amount really locked."""
+    # ---------------------------------------------------------------- the MARS lock
+
+    async def _server_request(self, method: str, params: list):
+        iface = self.network.interface if self.network else None
+        if iface is None:
+            raise Exception('not connected to a Marscoin server')
+        return await iface.session.send_request(method, params)
+
+    async def lockbox_outputs(self, address: str) -> List[dict]:
+        """Unspent outputs paying ``address`` (txid, vout, value, height).
+
+        Raises if the server can't answer, so a failed lookup is never
+        mistaken for an empty contract. Falls back to the repair RPC for
+        P2WSH outputs a server's index may have missed.
+        """
+        sh = bitcoin.address_to_scripthash(address)
+        out = [{'txid': u['tx_hash'], 'vout': u['tx_pos'], 'value': u.get('value', 0),
+                'height': u.get('height', 0)}
+               for u in await self._server_request('blockchain.scripthash.listunspent', [sh]) or []]
+        if out:
+            return out
+        try:
+            repaired = await self._server_request('blockchain.scripthash.repair', [sh, address]) or []
+        except Exception:
+            repaired = []
+        for item in repaired:
+            if not item.get('tx_hex'):
+                continue
+            tx = Transaction(item['tx_hex'])
+            for i, o in enumerate(tx.outputs()):
+                if o.address == address:
+                    out.append({'txid': item['tx_hash'], 'vout': i, 'value': o.value,
+                                'height': item.get('height', 0)})
+        return out
+
+    async def address_history(self, address: str) -> List[str]:
+        """Every transaction the server knows that touches ``address``. Raises
+        if the server can't answer."""
+        sh = bitcoin.address_to_scripthash(address)
+        return [h['tx_hash'] for h in
+                await self._server_request('blockchain.scripthash.get_history', [sh]) or []]
+
+    def _wallet_paid(self, address: str) -> List[dict]:
+        """Outputs to ``address`` in transactions our wallet knows."""
+        db = getattr(self.wallet, 'db', None)
+        found = []
+        try:
+            for txid in list(db.list_transactions()):
+                tx = db.get_transaction(txid)
+                for i, o in enumerate(tx.outputs() if tx else ()):
+                    if o.address == address:
+                        found.append({'txid': txid, 'vout': i, 'value': o.value, 'height': 0})
+        except Exception:
+            pass
+        return found
+
+    async def _server_has_tx(self, txid: str) -> bool:
+        try:
+            return bool(await self.network.get_transaction(txid))
+        except Exception:
+            return False
+
+    async def fund_mars_htlc(self, swap_id: str, password=None) -> str:
+        """Lock the swap's MARS, at most once.
+
+        The signed funding transaction is saved, and the swap marked
+        MARS_LOCKED, before anything is broadcast. Electrum raises on a
+        timeout or a server error even when the transaction went out, so
+        after an error only this same transaction is re-sent (by
+        broadcast_funding, every tick); a second lock is never signed.
+        Nothing is funded if the contract address already holds anything.
+        """
+        swap = self.db.load(swap_id)
+        if not swap or swap.role != SwapRole.MAKER.value:
+            raise Exception('Not a maker swap')
+        if not swap.mars_htlc_address:
+            raise Exception('MARS HTLC address not set (need peer pubkey)')
+        if swap.mars_funding_txid:
+            await self.broadcast_funding(swap)
+            return swap.mars_funding_txid
+
+        address = swap.mars_htlc_address
+        existing = await self.lockbox_outputs(address) or self._wallet_paid(address)
+        if existing:
+            lock = existing[0]
+            log.warning('swap %s: the contract already holds MARS (%s:%d); not funding again',
+                        swap_id[:8], lock['txid'][:16], lock['vout'])
+            swap.mars_funding_txid, swap.mars_funding_vout = lock['txid'], lock['vout']
+            swap.state = SwapState.MARS_LOCKED.value
+            self.db.save(swap)
+            self.extras.update(swap_id, mars_funding_seen=True)
+            return lock['txid']
+        if await self.address_history(address):
+            swap.state = SwapState.FAILED.value
+            swap.error_msg = 'the MARS contract address was used before; not funding it'
+            self.db.save(swap)
+            raise Exception(f'swap {swap_id[:8]}: {swap.error_msg}')
+
+        tx = create_funding_tx(self.wallet, address, swap.mars_amount_sat, password=password)
+        txid = tx.txid()
+        vout = next((i for i, o in enumerate(tx.outputs()) if o.address == address), None)
+        if vout is None:
+            raise Exception('the funding transaction does not pay the contract')
+        self.extras.update(swap_id, mars_funding_tx=tx.serialize())
+        swap.mars_funding_txid, swap.mars_funding_vout = txid, vout
+        swap.state = SwapState.MARS_LOCKED.value
+        self.db.save(swap)
+        # Known to the wallet at once, so its coins are never spent twice.
+        try:
+            self.wallet.add_transaction(tx)
+        except Exception as e:
+            log.debug('could not add the funding tx to the wallet: %s', e)
+        log.info('swap %s: MARS lock signed and saved, txid=%s', swap_id[:8], txid)
+        await self.broadcast_funding(swap)
+        return txid
+
+    async def broadcast_funding(self, swap: SwapData) -> bool:
+        """Send the saved funding transaction until a server knows it.
+
+        Raises if it could not be sent this time; the next tick tries again
+        with the very same transaction.
+        """
+        extra = self.extras.get(swap.swap_id)
+        raw = extra.get('mars_funding_tx')
+        if extra.get('mars_funding_seen') or not raw:
+            return True                 # done, or locked by an older version
+        txid = swap.mars_funding_txid
+        if not await self._server_has_tx(txid):
+            try:
+                await self.network.broadcast_transaction(Transaction(raw))
+            except Exception as e:
+                # A timeout says nothing about whether it went out.
+                if not await self._server_has_tx(txid):
+                    log.warning('swap %s: MARS lock %s not sent yet (%s); resending the '
+                                'same transaction next time', swap.swap_id[:8], txid[:16], e)
+                    raise
+        self.extras.update(swap.swap_id, mars_funding_seen=True)
+        log.info('swap %s: MARS lock broadcast, txid=%s', swap.swap_id[:8], txid)
+        return True
+
+    async def refund_mars_htlc(self, swap_id: str, password=None) -> List[str]:
+        """After the timeout, take back every output at our MARS contract.
+
+        Each refund signs the value of the output it spends, read from that
+        output's transaction. A lock that never reached any server is
+        dropped from the wallet instead, freeing its coins.
+        """
         swap = self.db.load(swap_id)
         if not swap or not swap.mars_funding_txid:
             raise Exception('No MARS funding to refund')
-        value = await self.mars_output_value(swap, swap.mars_funding_txid, swap.mars_funding_vout)
-        refund_tx = create_refund_tx(
-            funding_txid=swap.mars_funding_txid,
-            funding_vout=swap.mars_funding_vout,
-            funding_amount_sat=value,
-            witness_script=bfh(swap.mars_htlc_script),
-            refund_privkey=bfh(swap.my_privkey),
-            destination_address=self.wallet.get_receiving_address(),
-            locktime=swap.mars_locktime,
-        )
-        await self.network.broadcast_transaction(refund_tx)
+        outputs = await self.lockbox_outputs(swap.mars_htlc_address)
+        if not outputs:
+            return await self._nothing_to_refund(swap)
+        destination = self.wallet.get_receiving_address()
+        sent = list(self.extras.get(swap_id).get('mars_refunds', []))
+        for o in outputs:
+            value = await self.mars_output_value(swap, o['txid'], o['vout'])
+            if value <= MARS_REFUND_FEE_SAT + MARS_DUST_SAT:
+                log.info('swap %s: %d sat at %s:%d is too little to refund', swap_id[:8],
+                         value, o['txid'][:16], o['vout'])
+                continue
+            refund_tx = create_refund_tx(
+                funding_txid=o['txid'],
+                funding_vout=o['vout'],
+                funding_amount_sat=value,
+                witness_script=bfh(swap.mars_htlc_script),
+                refund_privkey=bfh(swap.my_privkey),
+                destination_address=destination,
+                locktime=swap.mars_locktime,
+            )
+            sent.append(refund_tx.txid())
+            self.extras.update(swap_id, mars_refunds=sent)    # before it can go out
+            await self.network.broadcast_transaction(refund_tx)
+            log.info('swap %s: refunded %d sat from %s:%d, txid=%s', swap_id[:8], value,
+                     o['txid'][:16], o['vout'], refund_tx.txid())
         swap.state = SwapState.MARS_REFUNDED.value
         self.db.save(swap)
-        log.info('swap %s: MARS refunded', swap_id[:8])
-        return refund_tx.txid()
+        return sent
+
+    async def _nothing_to_refund(self, swap: SwapData) -> List[str]:
+        """Nothing unspent at the contract: either the lock never went out,
+        or everything in it was already spent."""
+        extra = self.extras.get(swap.swap_id)
+        history = await self.address_history(swap.mars_htlc_address)
+        if not history and not await self._server_has_tx(swap.mars_funding_txid):
+            try:
+                self.wallet.remove_transaction(swap.mars_funding_txid)
+            except Exception as e:
+                log.debug('could not drop the funding tx from the wallet: %s', e)
+            swap.state = SwapState.FAILED.value
+            swap.error_msg = 'the MARS lock never reached the network; nothing was locked'
+        elif extra.get('mars_refunds'):
+            swap.state = SwapState.MARS_REFUNDED.value
+        else:
+            swap.error_msg = 'nothing left to refund: the MARS contract was already spent'
+            log.warning('swap %s: %s', swap.swap_id[:8], swap.error_msg)
+            swap.state = SwapState.FAILED.value
+        self.db.save(swap)
+        return []
