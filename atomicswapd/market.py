@@ -126,11 +126,11 @@ def parse_btc_usd(data: dict) -> float:
 
 
 def quote_marscoin(mars_data: dict, btc_data: dict, now: float) -> Quote:
+    """Dated by the MARS quote: BTC/USD (refreshed every few minutes by
+    mempool.space) moves too little to make the rate stale."""
     entry = mars_data['data'][MARS_CMC_ID]
-    times = [_timestamp(entry['quote']['USD'].get('last_updated') or entry.get('last_updated')),
-             _timestamp(btc_data.get('time'))]
-    known = [t for t in times if t]
-    return Quote(parse_mars_usd(mars_data) / parse_btc_usd(btc_data), min(known) if known else now)
+    at = _timestamp(entry['quote']['USD'].get('last_updated') or entry.get('last_updated'))
+    return Quote(parse_mars_usd(mars_data) / parse_btc_usd(btc_data), at or now)
 
 
 def quote_coingecko(data: dict, now: float) -> Quote:
