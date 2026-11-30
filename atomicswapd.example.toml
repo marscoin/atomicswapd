@@ -30,6 +30,7 @@ num_offers = 3                # tiers sized 1:2:3
 offer_ladder_mars = []
 tier_premium_percent = 4.0    # extra spread on the largest offer; 0 = one price for all
 floor_sats_per_mars = 0       # never sell below this many satoshis per MARS; 0 = no floor
+max_claim_fee_percent = 20    # skip or withdraw offers whose BTC claim would cost more at the current fee
 min_offer_mars = 10
 max_offer_mars = 1000
 daily_limit_mars = 10000

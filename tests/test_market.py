@@ -162,7 +162,8 @@ def live_maker(tmp_path):
     (tmp_path / 'electrum' / 'atomic_swaps').mkdir(parents=True)
     engine = MakerSwapEngine(FakeWallet(), FakeNetwork(), cfg.swaps_dir)
     engine.btc_monitor = FakeBtc()
-    feed = SimpleNamespace(market=Market(rate=1e-6, prices_at=time.time(), mars_usd=0.06, btc_usd=6e4))
+    feed = SimpleNamespace(market=Market(rate=1e-6, prices_at=time.time(), mars_usd=0.06, btc_usd=6e4,
+                                         btc_fee_fast=2))
     am = maker.CappedAutoMaker(engine, OrderBook(), cfg, feed)
     return am
 
@@ -207,3 +208,50 @@ def test_a_jump_between_refreshes_withdraws_offers_at_once(live_maker):
     asyncio.run(am.guard_offers())
     assert am.engine.network.interface.cancelled == [posted.swap_id]
     assert am.orderbook.get_my_offers() == []
+
+
+# ---------------------------------------------------------------- offers worth claiming
+
+def test_the_claim_size_estimate_covers_real_claims():
+    from electrum_mars.util import bfh
+    from atomicswapd.engine import build_btc_claim, tx_vsize
+    from swapfakes import maker_swap
+    for payout in ('bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq',
+                   'bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297'):
+        s = maker_swap(btc=100_000)
+        tx = build_btc_claim(txid='ab' * 32, vout=0, value=100_000,
+                             witness_script=bfh(s.btc_htlc_script), preimage=bfh(s.preimage),
+                             privkey=bfh(s.my_privkey), destination=payout, fee_sat=1_000)
+        assert tx_vsize(tx.serialize()) <= policy.CLAIM_VSIZE
+
+
+def test_offers_too_small_to_claim_are_skipped_while_fees_are_high(live_maker):
+    am = live_maker
+    am.cfg.maker.offer_ladder_mars = [10, 100, 1000]
+    am.cfg.maker.fee_percent = 0
+    am.cfg.maker.tier_premium_percent = 0
+    am.engine.wallet.confirmed = 100_000 * COIN
+    am.stats.last_rate_mars_btc = 1e-6           # 10 MARS = 1,000 sat; 1,000 MARS = 100,000 sat
+    am.market.market.btc_fee_fast = 2            # claim ~300 sat
+    assert am.calculate_offer_sizes() == [100 * COIN, 1000 * COIN]
+    am.market.market.btc_fee_fast = 50           # claim ~7,500 sat
+    assert am.calculate_offer_sizes() == [1000 * COIN]
+    am.market.market.btc_fee_fast = None         # unknown: nothing is worth the risk
+    assert am.calculate_offer_sizes() == []
+    plan = policy.plan_offers(market_rate=1e-6, inventory_sat=100_000 * COIN, locked_sat=0,
+                              daily_remaining_sat=10_000 * COIN, competing_rates=[],
+                              maker=am.cfg.maker, btc_fee_rate=50)
+    assert [p.mars_sat for p in plan] == [1000 * COIN]
+
+
+def test_posted_offers_are_withdrawn_when_fees_rise(live_maker):
+    am = live_maker
+    small, big = post(am, mars=10), post(am, mars=1000)
+    am.orderbook._my_offers[big.swap_id].btc_amount_sat = 1_000_000
+    asyncio.run(am.guard_offers())
+    assert am.engine.network.interface.cancelled == []
+    am.market.market.btc_fee_fast = 30                  # 4,500 sat to claim 10,000
+    asyncio.run(am.guard_offers())
+    assert am.engine.network.interface.cancelled == [small.swap_id]
+    assert [o.offer_id for o in am.orderbook.get_my_offers()] == [big.swap_id]
+    assert am.paused is None

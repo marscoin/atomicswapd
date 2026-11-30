@@ -255,9 +255,30 @@ class CappedAutoMaker(AutoMaker):
                 if o.maker_pubkey not in mine and o.maker_address != address]
 
     def calculate_offer_sizes(self) -> list:
-        """The operator's ladder (or 1:2:3 tiers), within the budget."""
+        """The operator's ladder (or 1:2:3 tiers), within the budget, without
+        offers too small to be worth claiming at the current Bitcoin fee."""
         total = min(self.get_available_balance_sat(), self.get_remaining_daily_limit_sat())
-        return policy.offer_sizes(total, self.cfg.maker)
+        sizes = policy.offer_sizes(total, self.cfg.maker)
+        market_rate = self.stats.last_rate_mars_btc
+        if not sizes or not market_rate:
+            return sizes
+        affordable = policy.affordable_sizes(
+            sizes, policy.lowest_rate(market_rate, self.cfg.maker), self.fast_fee_rate(),
+            self.cfg.maker.max_claim_fee_percent)
+        if len(affordable) < len(sizes):
+            log.info('skipping %d offer(s) too small to claim at %s sat/vB',
+                     len(sizes) - len(affordable), self.fast_fee_rate())
+        return affordable
+
+    def fast_fee_rate(self) -> Optional[float]:
+        """The fastest Bitcoin fee rate now (sat/vB), or None if unknown."""
+        m = self.market.market
+        fee = getattr(m, 'btc_fee_fast', None)
+        return float(fee) if isinstance(fee, (int, float)) and fee > 0 else None
+
+    def _too_costly(self, offer) -> bool:
+        return policy.claim_too_costly(offer.btc_amount_sat, self.fast_fee_rate(),
+                                       self.cfg.maker.max_claim_fee_percent)
 
     def calculate_tiered_rate(self, market_rate: float, tier_index: int, num_tiers: int) -> float:
         m = self.cfg.maker
@@ -329,16 +350,27 @@ class CappedAutoMaker(AutoMaker):
 
     async def guard_offers(self):
         """Between refreshes: withdraw the posted offers at once when
-        posting must pause (a price jump, sources that stop agreeing)."""
+        posting must pause (a price jump, sources that stop agreeing), and
+        those too small to claim since fees rose."""
         if self.cfg.mode != 'live' or self._guarding or self._refreshing():
             return
+        posted = self.orderbook.get_my_offers()
+        if not posted:
+            return
         problem = self.posting_problem()
-        if not problem or not self.orderbook.get_my_offers():
+        if problem:
+            reason, only = problem, None
+        elif any(self._too_costly(o) for o in posted):
+            reason, only = (f'the BTC claim would cost more than '
+                            f'{self.cfg.maker.max_claim_fee_percent:g}% at '
+                            f'{self.fast_fee_rate()} sat/vB'), self._too_costly
+        else:
             return
         self._guarding = True
         try:
-            self.paused = problem
-            await asyncio.wait_for(self.withdraw_offers(problem),
+            if problem:
+                self.paused = problem
+            await asyncio.wait_for(self.withdraw_offers(reason, only),
                                    self.cfg.maker.refresh_timeout_seconds)
         except Exception as e:
             log.warning('withdrawing offers: %s', e)

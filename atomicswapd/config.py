@@ -68,6 +68,10 @@ class Maker:
     inventory_cap_percent: float = 30
     # Never offer MARS for less than this many satoshis each (0: no floor).
     floor_sats_per_mars: float = 0
+    # Skip, or withdraw, any offer whose BTC claim would cost more than this
+    # share of its BTC amount at the current fastest fee. Small offers stay
+    # up while fees are low.
+    max_claim_fee_percent: float = 20
     # Swaps in progress allowed per buyer (per relay client tag)
     max_pending_per_taker: int = 1
     # Of those, how many may have MARS locked and no BTC paid yet. Buyers
@@ -136,6 +140,8 @@ class Config:
         if any(not m.min_offer_mars <= s <= m.max_offer_mars for s in m.offer_ladder_mars):
             raise ConfigError('every size in maker.offer_ladder_mars must be between '
                               'maker.min_offer_mars and maker.max_offer_mars')
+        if not 0 < m.max_claim_fee_percent <= 50:
+            raise ConfigError('maker.max_claim_fee_percent must be in (0, 50]')
         if m.floor_sats_per_mars < 0:
             raise ConfigError('maker.floor_sats_per_mars must not be negative')
         if not 0 < self.price_max_spread_percent <= 50:

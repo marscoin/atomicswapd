@@ -309,7 +309,8 @@ class Service:
                 market_rate=m.offer_rate(self.cfg.max_price_age_seconds) if m else None,
                 inventory_sat=inventory, locked_sat=locked,
                 daily_remaining_sat=self.automaker.get_remaining_daily_limit_sat(),
-                competing_rates=competing, maker=self.cfg.maker)
+                competing_rates=competing, maker=self.cfg.maker,
+                btc_fee_rate=self.automaker.fast_fee_rate())
             out['plan'] = [p.to_dict() for p in plan]
         return out
 

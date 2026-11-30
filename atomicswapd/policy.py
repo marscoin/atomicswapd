@@ -44,6 +44,9 @@ MIN_BTC_WINDOW_SEC = 2 * 3600
 MAKER_CLAIM_MIN_BLOCKS = 12
 MIN_ACCEPT_BLOCKS = 16
 CLAIM_CONFIRMATIONS = 6
+# The BTC claim's size: one P2WSH contract input with the secret, one
+# output to the payout address (136 vB to P2WPKH, 148 vB to P2TR), rounded up.
+CLAIM_VSIZE = 150
 
 # Auto-Maker
 MIN_BALANCE_THRESHOLD_MARS = 200
@@ -182,6 +185,26 @@ def compete(rate: float, competing_rates: Iterable[float], market_rate: float,
     return max(rate - (rate - best) / 2, floor)
 
 
+def claim_fee_sat(fee_rate: float) -> int:
+    """What the BTC claim costs at ``fee_rate`` sat/vB."""
+    return int(-(-fee_rate * CLAIM_VSIZE // 1))
+
+
+def claim_too_costly(btc_sat: int, fee_rate: Optional[float], max_percent: float) -> bool:
+    """Would claiming ``btc_sat`` at ``fee_rate`` cost more than
+    ``max_percent`` of it? Unknown fees count as too costly."""
+    if not fee_rate or fee_rate <= 0:
+        return True
+    return claim_fee_sat(fee_rate) > btc_sat * max_percent / 100
+
+
+def affordable_sizes(sizes: List[int], min_rate: float, fee_rate: Optional[float],
+                     max_percent: float) -> List[int]:
+    """The sizes whose BTC price, at the lowest rate the maker would ask,
+    is worth claiming at the current fee."""
+    return [s for s in sizes if not claim_too_costly(int(s * min_rate), fee_rate, max_percent)]
+
+
 def with_floor(rate: float, floor_sats_per_mars: float) -> float:
     """``rate`` (BTC per MARS), raised to the operator's floor price if set."""
     return max(rate, (floor_sats_per_mars or 0) / COIN)
@@ -202,10 +225,17 @@ class PlannedOffer:
         return d
 
 
+def lowest_rate(market_rate: float, maker) -> float:
+    """The lowest rate the maker asks: the minimum spread, or the floor."""
+    return with_floor(market_rate * (1 + maker.fee_percent / 100),
+                      getattr(maker, 'floor_sats_per_mars', 0))
+
+
 def plan_offers(*, market_rate: Optional[float], inventory_sat: int, locked_sat: int,
                 daily_remaining_sat: int, competing_rates: Iterable[float],
-                maker) -> List[PlannedOffer]:
-    """The offers the maker posts now, given a fresh market rate."""
+                maker, btc_fee_rate: Optional[float] = None) -> List[PlannedOffer]:
+    """The offers the maker posts now, given a fresh market rate and the
+    current fastest Bitcoin fee rate (None: no fee check)."""
     if not market_rate or market_rate <= 0:
         return []
     budget = offer_budget_sat(
@@ -214,6 +244,9 @@ def plan_offers(*, market_rate: Optional[float], inventory_sat: int, locked_sat:
         cap_percent=maker.inventory_cap_percent,
         daily_remaining_sat=daily_remaining_sat)
     sizes = offer_sizes(budget, maker)
+    if btc_fee_rate is not None:
+        sizes = affordable_sizes(sizes, lowest_rate(market_rate, maker), btc_fee_rate,
+                                 getattr(maker, 'max_claim_fee_percent', 20))
     competing_rates = list(competing_rates)
     plan = []
     for i, mars_sat in enumerate(sizes):

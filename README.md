@@ -39,6 +39,7 @@ These are requirements, not settings:
   - One pending swap per buyer (per ElectrumX client tag).
   - Small offers by default, with bigger limits for buyers who have completed swaps before.
 - **Prices from sources that agree.** Offers are priced from price.marscoin.org (over mempool.space's BTC price), CoinGecko and CoinPaprika, and only while at least two of them are fresh and within 15% of each other. After the price moves more than 10% within 15 minutes, offers pause for 30 minutes. While paused, posted offers are withdrawn; `.market.problem` says why. An optional floor (`floor_sats_per_mars`) is never undercut.
+- **Only offers worth claiming.** An offer whose Bitcoin claim would cost more than 20% of its BTC amount at the current fastest fee (`max_claim_fee_percent`) is not posted, and is withdrawn if fees rise. Small offers stay up while fees are low.
 - **No raw IP addresses.** Abuse limits use the keyed client tags the relay servers provide.
 - **Hot wallet only.** The daemon holds only the inventory it is selling. Profits are swept out.
 - **The operator interface is private** and separate from anything the public can reach.
