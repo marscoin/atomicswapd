@@ -68,6 +68,9 @@ class Maker:
     inventory_cap_percent: float = 30
     # Swaps in progress allowed per buyer (per relay client tag)
     max_pending_per_taker: int = 1
+    # Of those, how many may have MARS locked and no BTC paid yet. Buyers
+    # on relays that send no tag share one allowance.
+    max_unpaid_per_taker: int = 1
 
 
 @dataclass
@@ -135,6 +138,8 @@ class Config:
                               'than the offer lifetime')
         if m.max_pending_per_taker < 1:
             raise ConfigError('maker.max_pending_per_taker must be at least 1')
+        if m.max_unpaid_per_taker < 1:
+            raise ConfigError('maker.max_unpaid_per_taker must be at least 1')
         if self.public_url and not self.public_url.startswith(('http://', 'https://')):
             raise ConfigError('public_url must start with http:// or https://')
         if self.poll_seconds < 2 or self.market_seconds < 10:

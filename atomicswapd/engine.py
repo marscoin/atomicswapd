@@ -208,6 +208,14 @@ class MakerBtcMonitor(BtcMonitor):
     async def get_tx_info(self, txid: str) -> Optional[dict]:
         return await self._get(f'/tx/{txid}')
 
+    async def address_paid(self, address: str, amount_sat: int) -> Optional[bool]:
+        """Whether ``address`` holds an output of at least ``amount_sat``,
+        confirmed or not. None if mempool.space can't say."""
+        utxos = await self._get(f'/address/{address}/utxo')
+        if not isinstance(utxos, list):
+            return None
+        return any(u.get('value', 0) >= amount_sat for u in utxos)
+
     async def broadcast_tx(self, tx_hex: str) -> Optional[str]:
         """Send to mempool.space and Blockstream; the txid if either took it."""
         session = await self._get_session()

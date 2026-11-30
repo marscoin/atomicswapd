@@ -192,6 +192,11 @@ class FakeBtc:
                     return {'txid': txid, 'vout': i, 'value': o.value, 'confirmations': conf}
         return None
 
+    async def address_paid(self, address, amount):
+        if self.down:
+            return None
+        return bool(await self.check_htlc_funded(address, amount, min_confirmations=0))
+
     async def get_outspend(self, txid, vout):
         if self.down:
             return None

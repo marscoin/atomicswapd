@@ -9,7 +9,10 @@ maker needs on top:
   the exposure is bounded; the cap and the daily limit are checked again
   right before any MARS is locked;
 * a daily limit computed from the real swap history;
-* at most N swaps in progress per buyer (relay client tag);
+* at most N swaps in progress, and at most M with MARS locked but no BTC
+  paid yet, per buyer (relay client tag; acceptances without a tag share
+  one bucket); a lock left unpaid is reported to the relays as soon as
+  the buyer's pay window closes;
 * acceptances read only from the configured relays, and only if they
   came in before the offer expired;
 * prices only from fresh market data, never a fallback;
@@ -46,6 +49,7 @@ DAY = 24 * 3600
 EXPIRE_GRACE_SEC = 600
 PRUNE_AFTER_SEC = 3600       # expired offers with no buyer are deleted after this
 ACCEPT_GRACE_SEC = 60        # clock difference allowed between a relay and us
+UNTAGGED = 'untagged'        # the bucket for acceptances from relays that send no tag
 RELAY_RESOLVE_SEC = 3600
 
 # A maker swap in these states has MARS committed to a buyer.
@@ -163,10 +167,18 @@ class TakerTags:
                 json.dump(self.tags, f)
             os.replace(tmp, self.path)
 
-    def pending(self, tag: str, swaps: List[SwapData], exclude: str = '') -> int:
+    def _mine(self, tag: str, swaps: List[SwapData], exclude: str):
         by_id = {s.swap_id: s for s in swaps}
-        return sum(1 for sid, t in self.tags.items()
-                   if t == tag and sid != exclude and sid in by_id and is_committed(by_id[sid]))
+        return [by_id[sid] for sid, t in self.tags.items()
+                if t == tag and sid != exclude and sid in by_id and is_committed(by_id[sid])]
+
+    def pending(self, tag: str, swaps: List[SwapData], exclude: str = '') -> int:
+        """This buyer's swaps with MARS committed."""
+        return len(self._mine(tag, swaps, exclude))
+
+    def unpaid(self, tag: str, swaps: List[SwapData], exclude: str = '') -> int:
+        """This buyer's swaps with MARS committed and no BTC paid."""
+        return sum(1 for s in self._mine(tag, swaps, exclude) if not s.btc_funding_txid)
 
 
 class CappedAutoMaker(AutoMaker):
@@ -390,6 +402,8 @@ class GuardedSwapWorker(SwapWorker):
             swap.btc_htlc_address, swap.btc_amount_sat, min_confirmations=1)
         if found:
             await self.engine.record_btc_funding(swap.swap_id, found)
+        else:
+            await self._report_if_unpaid(swap)
 
     def _refuse_once(self, swap: SwapData, reason: str):
         if swap.swap_id not in self._busy_logged:
@@ -468,16 +482,45 @@ class GuardedSwapWorker(SwapWorker):
             self._refuse_once(swap, problem)
             return None
         tag = acceptance.get('taker_tag')
-        if tag:
-            pending = self.tags.pending(tag, self.engine.get_all_swaps(), exclude=swap.swap_id)
-            if pending >= self.cfg.maker.max_pending_per_taker:
-                if swap.swap_id not in self._busy_logged:
-                    self._busy_logged.add(swap.swap_id)
-                    log.warning('offer %s: buyer already has %d swap(s) in progress; '
-                                'not locking MARS', swap.swap_id[:8], pending)
-                return None
-            self.tags.set(swap.swap_id, tag)
+        tag = tag if isinstance(tag, str) and tag else UNTAGGED
+        swaps = self.engine.get_all_swaps()
+        pending = self.tags.pending(tag, swaps, exclude=swap.swap_id)
+        if pending >= self.cfg.maker.max_pending_per_taker:
+            self._refuse_once(swap, f'the buyer already has {pending} swap(s) in progress')
+            return None
+        unpaid = self.tags.unpaid(tag, swaps, exclude=swap.swap_id)
+        if unpaid >= self.cfg.maker.max_unpaid_per_taker:
+            self._refuse_once(swap, f'the buyer has {unpaid} lock(s) not paid for yet')
+            return None
+        self.tags.set(swap.swap_id, tag)
         return acceptance
+
+    async def _report_if_unpaid(self, swap: SwapData):
+        """Once the buyer's pay window has closed (fewer than
+        MIN_ACCEPT_BLOCKS left, when the wallets stop offering payment) and
+        nothing was paid, report the abandoned lock to the relays at once.
+        The MARS itself comes back at its timeout."""
+        extra = self.engine.extras.get(swap.swap_id)
+        if extra.get('abandoned_reported_at') or not swap.btc_locktime:
+            return
+        if extra.get('mars_funding_tx') and not extra.get('mars_funding_seen'):
+            return              # our own lock isn't out: not the buyer's doing
+        btc_height = await self.engine.btc_monitor.get_block_height()
+        if not btc_height or swap.btc_locktime - btc_height >= policy.MIN_ACCEPT_BLOCKS:
+            return
+        paid = await self.engine.btc_monitor.address_paid(swap.btc_htlc_address, swap.btc_amount_sat)
+        if paid is None or paid:
+            return
+        log.info('swap %s: the buyer\'s pay window closed without payment; reporting it',
+                 swap.swap_id[:8])
+        await self._report_abandoned(swap.swap_id)
+
+    async def _report_abandoned(self, offer_id: str):
+        """Report an acceptance to the relays, once."""
+        if self.engine.extras.get(offer_id).get('abandoned_reported_at'):
+            return
+        await super()._report_abandoned(offer_id)
+        self.engine.extras.update(offer_id, abandoned_reported_at=time.time())
 
 
 def public_swap(s: SwapData) -> dict:

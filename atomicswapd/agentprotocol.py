@@ -163,6 +163,11 @@ def protocol_view(st: dict, now: float) -> dict:
                 'claims only that address',
                 f'the taker has fewer than {mc.get("max_pending_per_taker", 1)} other swap(s) '
                 'in progress with this maker',
+                f'the taker has fewer than {mc.get("max_unpaid_per_taker", 1)} lock(s) with this '
+                'maker not paid for yet (takers on relays without client tags share one count)',
+                'the acceptance reached a relay of this maker\'s configuration before the '
+                'offer\'s expires_at',
+                'MARS locked in swaps stays within this maker\'s exposure cap and daily limit',
             ],
             'source': 'EM qt.py _accept_offer, swap_worker.py _advance_maker and _acceptance_problem; '
                       'SD maker.py GuardedSwapWorker',

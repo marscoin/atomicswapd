@@ -483,6 +483,7 @@ class Service:
                 'offer_minutes': self.cfg.maker.offer_minutes,
                 'refresh_seconds': self.cfg.maker.refresh_seconds,
                 'max_pending_per_taker': self.cfg.maker.max_pending_per_taker,
+                'max_unpaid_per_taker': self.cfg.maker.max_unpaid_per_taker,
                 'min_offer_mars': self.cfg.maker.min_offer_mars,
                 'max_offer_mars': self.cfg.maker.max_offer_mars,
             },

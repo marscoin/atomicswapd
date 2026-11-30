@@ -397,3 +397,66 @@ def test_an_acceptance_without_a_time_counts_from_when_we_first_saw_it(engine, c
     engine.network.interface.acceptances[swap.swap_id] = {'taker_pubkey': '02' + '11' * 32}
     monkeypatch.setattr(maker_mod.time, 'time', lambda: swap.created_at + 900 + 300)
     assert run(worker_for(engine, cfg)._check_for_acceptance(swap)) is None
+
+
+# ---------------------------------------------------------------- M3: griefing
+
+def acceptance_test_worker(engine, cfg, monkeypatch, acceptance):
+    from atomicswapd import maker as maker_mod
+
+    async def query(self, s):
+        return dict(acceptance)
+    monkeypatch.setattr(maker_mod.GuardedSwapWorker, '_query_acceptance', query)
+    return worker_for(engine, cfg)
+
+
+def test_one_unpaid_lock_per_buyer_even_with_room_for_more_swaps(engine, cfg, monkeypatch):
+    cfg.maker.max_pending_per_taker = 3
+    w = acceptance_test_worker(engine, cfg, monkeypatch, {'taker_pubkey': '02' + '11' * 32,
+                                                           'taker_tag': 'A'})
+    unpaid = maker_swap(state='mars_locked', mars_funding_txid='aa' * 32)
+    engine.db.save(unpaid)
+    w.tags.set(unpaid.swap_id, 'A')
+    assert run(w._check_for_acceptance(offer(engine, cfg))) is None
+    # Once that buyer has paid, another swap is fine.
+    unpaid.btc_funding_txid = 'bb' * 32
+    unpaid.state = 'btc_locked'
+    engine.db.save(unpaid)
+    assert run(w._check_for_acceptance(offer(engine, cfg))) is not None
+
+
+def test_acceptances_without_a_tag_share_one_allowance(engine, cfg, monkeypatch):
+    w = acceptance_test_worker(engine, cfg, monkeypatch, {'taker_pubkey': '02' + '11' * 32})
+    first = offer(engine, cfg)
+    assert run(w._check_for_acceptance(first)) is not None
+    s = engine.get_swap(first.swap_id)
+    s.peer_pubkey, s.state = '02' + '11' * 32, 'mars_locked'
+    engine.db.save(s)
+    assert run(w._check_for_acceptance(offer(engine, cfg))) is None
+
+
+def test_an_unpaid_lock_is_reported_when_the_pay_window_closes(engine, cfg):
+    btc, relay = engine.btc_monitor, engine.network.interface
+    swap = maker_swap(state='mars_locked', btc_locktime=BTC_HEIGHT + 16, mars_funding_txid='aa' * 32)
+    engine.db.save(swap)
+    w = worker_for(engine, cfg)
+    run(w._advance_maker(swap))
+    assert relay.reported == []                     # 16 blocks left: still time to pay
+    btc.mine()
+    run(w._advance_maker(swap))
+    assert relay.reported == [swap.swap_id]         # 15 left: hours before the MARS timeout
+    run(w._advance_maker(swap))
+    engine.network.height = swap.mars_locktime
+    run(w._tick())                                  # refund time: no second report
+    assert relay.reported == [swap.swap_id]
+
+
+def test_a_buyer_who_paid_is_not_reported(engine, cfg):
+    btc, relay = engine.btc_monitor, engine.network.interface
+    swap = maker_swap(state='mars_locked', btc_locktime=BTC_HEIGHT + 15, mars_funding_txid='aa' * 32)
+    engine.db.save(swap)
+    btc.fund(swap.btc_htlc_address, swap.btc_amount_sat, confirmations=0)   # in the mempool
+    run(worker_for(engine, cfg)._advance_maker(swap))
+    btc.down = True
+    run(worker_for(engine, cfg)._advance_maker(swap))
+    assert relay.reported == []

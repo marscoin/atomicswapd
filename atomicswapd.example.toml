@@ -28,7 +28,8 @@ inventory_cap_percent = 30    # locked in swaps + on offer, as a share of invent
 offer_minutes = 15
 refresh_seconds = 300
 refresh_timeout_seconds = 120 # a refresh that takes longer is abandoned and retried
-max_pending_per_taker = 1
+max_pending_per_taker = 1     # swaps in progress per buyer (relay client tag)
+max_unpaid_per_taker = 1      # ...of which with MARS locked and no BTC paid yet
 
 # Order-book relays the dashboard watches. The wallet itself uses
 # Electrum-Mars's server list.
