@@ -23,10 +23,10 @@ from .agentapi import MARS_SPEND_FEE_ZUBRINS, envelope
 try:
     from electrum_mars.plugins.atomic_swap import safety as _safety
     MARS_MIN_CONFIRMATIONS = _safety.MARS_MIN_CONFIRMATIONS
-    MAKER_CLAIM_MARGIN_BLOCKS = _safety.MAKER_CLAIM_MARGIN_BLOCKS
 except ImportError:                                   # pragma: no cover
     MARS_MIN_CONFIRMATIONS = 2
-    MAKER_CLAIM_MARGIN_BLOCKS = 3
+# This maker's own rules (SD policy.py), stricter than the engine's.
+MAKER_CLAIM_MARGIN_BLOCKS = policy.MAKER_CLAIM_MIN_BLOCKS
 try:
     from electrum_mars.version import ELECTRUM_VERSION as ENGINE_VERSION
 except ImportError:                                   # pragma: no cover
@@ -35,7 +35,7 @@ except ImportError:                                   # pragma: no cover
 MAKER_BTC_CONFIRMATIONS = 1      # EM swap_worker.py _advance_maker: check_htlc_funded(min_confirmations=1)
 MAKER_POLL_SECONDS = 30          # EM swap_worker.py POLL_INTERVAL_SEC
 BTC_SPEND_VBYTES_WALLET = 150    # MW safety.js BTC_SPEND_VBYTES
-BTC_SPEND_VBYTES_ENGINE = 200    # EM swap_engine.py claim_btc / refund_btc_htlc: fee_rate * 200
+BTC_SPEND_VBYTES_ENGINE = 200    # EM swap_engine.py refund_btc_htlc: fee_rate * 200
 DUST_SATS = 546                  # MW safety.js DUST
 ELECTRUM_PROTOCOL = '1.4'        # SD electrumx.py PROTOCOL; EM version.py PROTOCOL_VERSION
 
@@ -155,12 +155,19 @@ def protocol_view(st: dict, now: float) -> dict:
             'maker_checks': [
                 'btc_locktime is a positive integer',
                 f'at least {policy.MIN_BTC_WINDOW_SEC} seconds of Bitcoin blocks remain before btc_locktime',
+                f'this maker: at least {policy.MIN_ACCEPT_BLOCKS} Bitcoin blocks remain before '
+                'btc_locktime',
                 'the refund order holds (see taker_checks.refund_order) with this btc_locktime',
                 'btc_htlc_address must be the address computed from payment_hash160, maker_pubkey '
                 '(recipient), taker_pubkey (sender) and btc_locktime: the maker watches and '
                 'claims only that address',
                 f'the taker has fewer than {mc.get("max_pending_per_taker", 1)} other swap(s) '
                 'in progress with this maker',
+                f'the taker has fewer than {mc.get("max_unpaid_per_taker", 1)} lock(s) with this '
+                'maker not paid for yet (takers on relays without client tags share one count)',
+                'the acceptance reached a relay of this maker\'s configuration before the '
+                'offer\'s expires_at',
+                'MARS locked in swaps stays within this maker\'s exposure cap and daily limit',
             ],
             'source': 'EM qt.py _accept_offer, swap_worker.py _advance_maker and _acceptance_problem; '
                       'SD maker.py GuardedSwapWorker',
@@ -220,8 +227,9 @@ def protocol_view(st: dict, now: float) -> dict:
             'marscoin_lock_before_taker_pays': MARS_MIN_CONFIRMATIONS,
             'bitcoin_payment_before_maker_claims': MAKER_BTC_CONFIRMATIONS,
             'maker_claim_cutoff_blocks_before_bitcoin_refund': MAKER_CLAIM_MARGIN_BLOCKS,
-            'source': 'EM safety.py MARS_MIN_CONFIRMATIONS, MAKER_CLAIM_MARGIN_BLOCKS; '
-                      'swap_worker.py _advance_maker',
+            'maker_claim_confirmations_before_done': policy.CLAIM_CONFIRMATIONS,
+            'source': 'EM safety.py MARS_MIN_CONFIRMATIONS; SD policy.py MAKER_CLAIM_MIN_BLOCKS, '
+                      'CLAIM_CONFIRMATIONS; engine.py advance_claim',
         },
         'sequence': [
             {'step': 1, 'actor': 'taker', 'action': 'Read offers',
@@ -247,7 +255,8 @@ def protocol_view(st: dict, now: float) -> dict:
             {'step': 8, 'actor': 'maker', 'action': 'Claim BTC',
              'detail': f'After {MAKER_BTC_CONFIRMATIONS} confirmation(s), and only while at least '
                        f'{MAKER_CLAIM_MARGIN_BLOCKS} blocks remain before btc_locktime. The claim '
-                       'puts the secret on the Bitcoin chain.'},
+                       'puts the secret on the Bitcoin chain. It signals replace-by-fee and is '
+                       'replaced with a higher fee every block until it confirms.'},
             {'step': 9, 'actor': 'taker', 'action': 'Read the secret and claim MARS',
              'detail': 'Find the transaction spending the Bitcoin contract; the secret is the '
                        '32-byte witness item whose HASH160 is payment_hash160. Claim the Marscoin '
@@ -319,10 +328,11 @@ def protocol_view(st: dict, now: float) -> dict:
             'marscoin_fee_note': 'Fixed, and taken from the contract amount: a taker receives '
                                  'mars_amount_sat minus this.',
             'bitcoin_payment': 'The taker\'s own transaction fee, on top of btc_amount_sat.',
-            'bitcoin_claim': f'Paid by the maker out of the contract: mempool.space halfHourFee '
-                             f'times {BTC_SPEND_VBYTES_ENGINE} vbytes.',
+            'bitcoin_claim': 'Paid by the maker out of the contract: mempool.space fastestFee '
+                             'times the claim\'s size, raised every block until it confirms '
+                             '(at most half the amount).',
             'source': 'EM atomic_swap_htlc.py create_claim_tx, create_refund_tx; '
-                      'swap_engine.py claim_btc; btc_monitor.py get_fee_rate; MW safety.js MARS_SPEND_FEE',
+                      'SD engine.py advance_claim; MW safety.js MARS_SPEND_FEE',
         },
         'this_maker': {
             'offer_lifetime_seconds': int(mc.get('offer_minutes', 15) * 60),

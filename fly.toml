@@ -29,3 +29,8 @@ kill_timeout = 30
 [[vm]]
   size = "shared-cpu-1x"
   memory = "1gb"
+
+# The maker's watchdog exits the process when offers stop refreshing and a
+# restart of the maker didn't help; come back up every time.
+[[restart]]
+  policy = "always"

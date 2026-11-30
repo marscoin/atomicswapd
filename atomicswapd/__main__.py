@@ -4,8 +4,11 @@
   atomicswapd status [URL]     setup stage and next step of a running maker
   atomicswapd wallet create    create the hot wallet (prints the seed once,
                                or --seed-file PATH writes it to a private file)
+  atomicswapd wallet restore --seed-file PATH
+                               restore the hot wallet from a seed in a file
   atomicswapd wallet address   show the deposit address
   atomicswapd check            validate the configuration and exit
+  atomicswapd backup PATH      copy the swap database to PATH (safe while running)
 """
 
 import argparse
@@ -115,8 +118,15 @@ def _run_without_node(cfg, desktop_token=None):
 
 
 def _wallet(cfg, action, seed_file=None):
-    from .node import create_wallet, wallet_password
-    if action == 'create':
+    from .node import create_wallet, restore_wallet, wallet_password
+    if action == 'restore':
+        if not seed_file:
+            raise SystemExit('give the seed in a file: --seed-file PATH')
+        result = restore_wallet(cfg, wallet_password(), seed_file)
+        print(f'Wallet restored. Deposit address: {result["address"]}')
+        print(f'Delete {seed_file} now. Put the swap database back before you restart the '
+              'daemon, so it can finish the swaps in progress.')
+    elif action == 'create':
         result = create_wallet(cfg, wallet_password())
         if seed_file:
             # For automated setups: the seed never appears in a terminal or log.
@@ -146,6 +156,30 @@ def _wallet(cfg, action, seed_file=None):
         db = WalletDB(storage.read(), manual_upgrades=False)
         wallet = Wallet(db, storage, config=electrum_config(cfg))
         print(wallet.get_receiving_address())
+
+
+def _backup(cfg, path):
+    """A consistent copy of the swap database, taken with SQLite's backup
+    API so it is safe while the maker runs. With the wallet seed it is what
+    restores swaps in progress; see the README's "Backups"."""
+    import sqlite3
+    src = os.path.join(cfg.swaps_dir, 'atomic_swaps.db')
+    if not os.path.exists(src):
+        raise SystemExit(f'no swap database at {src}')
+    if os.path.exists(path):
+        raise SystemExit(f'{path} already exists; choose a new name')
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    source, target = sqlite3.connect(src), sqlite3.connect(path)
+    try:
+        source.backup(target)
+        swaps = target.execute('SELECT COUNT(*) FROM swaps').fetchone()[0]
+    finally:
+        source.close()
+        target.close()
+    _match_owner(path, cfg.data_dir)
+    print(f'Copied {swaps} swap record(s) to {path}.')
 
 
 def _match_owner(path, like):
@@ -213,10 +247,12 @@ def main(argv=None):
     parser.add_argument('--port', type=int, help='HTTP port (0 = any free port)')
     sub = parser.add_subparsers(dest='command')
     w = sub.add_parser('wallet', help='manage the hot wallet')
-    w.add_argument('action', choices=['create', 'address'])
-    w.add_argument('--seed-file', help='write the new seed to this file (mode 0600) '
-                                       'instead of printing it')
+    w.add_argument('action', choices=['create', 'restore', 'address'])
+    w.add_argument('--seed-file', help='create: write the new seed to this file (mode 0600) '
+                                       'instead of printing it; restore: read the seed from it')
     sub.add_parser('check', help='validate the configuration and exit')
+    b = sub.add_parser('backup', help='copy the swap database (safe while the maker runs)')
+    b.add_argument('path', help='where to write the copy, e.g. /data/backup/swaps-DATE.db')
     sub.add_parser('selftest', help='load the whole engine (wallet, swap code, native '
                                     'libraries) and exit; for packaged builds')
     st = sub.add_parser('status', help="a running maker's setup stage and next step")
@@ -253,6 +289,8 @@ def main(argv=None):
             print(f'No {DESKTOP_TOKEN_ENV} given; this session\'s token is {desktop_token}', flush=True)
     if args.command == 'wallet':
         _wallet(cfg, args.action, getattr(args, 'seed_file', None))
+    elif args.command == 'backup':
+        _backup(cfg, args.path)
     elif args.command == 'check':
         print(f'ok: mode={cfg.mode}, {len(cfg.servers)} relays, data in {cfg.data_dir}')
     elif args.no_node:

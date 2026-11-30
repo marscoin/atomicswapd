@@ -128,7 +128,11 @@ def make_app(service, max_stream_clients: int = 200,
             'Cache-Control': 'max-age=300' if ready else 'no-store'})
 
     async def healthz(request):
-        return web.json_response({'ok': True, 'revision': service.revision})
+        stalled = getattr(service, 'maker_stalled', lambda: False)()
+        body = {'ok': not stalled, 'revision': service.revision}
+        if stalled:
+            body['error'] = 'the maker stopped refreshing offers'
+        return web.json_response(body, status=503 if stalled else 200)
 
     async def stream(request):
         if len(clients) >= max_stream_clients:

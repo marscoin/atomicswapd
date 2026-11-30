@@ -3,12 +3,15 @@
 import asyncio
 import collections
 import logging
+import math
+import os
 import time
 from typing import Dict, List, Optional
 
 import aiohttp
 
 from . import __version__, book, policy
+from .alerts import Alerts
 from .config import Config
 from .electrumx import Relay
 from .market import MarketFeed
@@ -57,10 +60,42 @@ def setup_stage(maker: dict, *, mode: str, payout_set: bool, cap_percent: float)
             return stage('waiting_for_price', 'Wait for a fresh market price.')
         return stage('ready', 'Review "Would post now" on the dashboard, then set '
                      'ATOMICSWAPD_MODE=live.')
+    if maker.get('stalled'):
+        return stage('maker_stalled', 'Offers stopped refreshing. The daemon restarts the '
+                     'maker on its own, and exits for a clean restart if that fails.')
     if not maker.get('offers'):
         return stage('live', 'Live. The first offers are posted at the next refresh '
                      '(every few minutes).')
     return stage('live', 'Live and posting offers.')
+
+
+PUBLIC_BALANCE_FIGURES = ('confirmed', 'unconfirmed', 'locked', 'on_offer', 'inventory',
+                          'sold_today')
+
+
+def rounded(value: float, digits: int = 2) -> float:
+    """``value`` to ``digits`` significant figures (12,345 -> 12,000)."""
+    if not value:
+        return 0
+    places = digits - 1 - math.floor(math.log10(abs(value)))
+    out = round(value, places)
+    return int(out) if places <= 0 else out
+
+
+def public_maker(maker: dict) -> dict:
+    """The maker's status as the public sees it: balances to two
+    significant figures and exposure to 5 points, so the snapshot doesn't
+    show the hot wallet's exact holdings."""
+    bal = maker.get('balance')
+    if not bal:
+        return maker
+    shown = dict(bal)
+    for key in PUBLIC_BALANCE_FIGURES:
+        if isinstance(shown.get(key), (int, float)):
+            shown[key] = rounded(shown[key])
+    if isinstance(shown.get('exposure_percent'), (int, float)):
+        shown['exposure_percent'] = 5 * round(shown['exposure_percent'] / 5)
+    return {**maker, 'balance': shown}
 
 
 class Service:
@@ -86,6 +121,8 @@ class Service:
         # Electrum-Mars swap machinery (only with a wallet)
         self.engine = self.orderbook = self.worker = self.automaker = None
         self.maker_error: Optional[str] = None
+        self.maker_started_at: Optional[float] = None
+        self.alerts = Alerts()
 
     # ------------------------------------------------------------ events
 
@@ -96,6 +133,11 @@ class Service:
     def touch(self):
         self.revision += 1
         self.changed.set()
+
+    def _publish_alerts(self):
+        """Alerts raised on the wallet's thread, into the activity feed."""
+        for a in self.alerts.take_new():
+            self.event('alert', a['text'], alert=a['kind'])
 
     def _on_mars_tip(self, relay: Relay):
         h = relay.tip_height
@@ -142,20 +184,26 @@ class Service:
             self.event('maker', f'Maker did not start: {e}')
             return
         if self.cfg.mode == 'live':
+            self.maker_started_at = time.time()
             self.event('maker', 'Maker is live: posting offers')
         else:
             self.event('maker', 'Maker is watching: nothing is posted or locked')
 
     def _create_maker(self):
         from electrum_mars.plugins.atomic_swap.orderbook import OrderBook
-        from electrum_mars.plugins.atomic_swap.swap_engine import SwapEngine
-        from .maker import CappedAutoMaker, GuardedSwapWorker, check_btc_address
+        from .engine import MakerSwapEngine
+        from .maker import (CappedAutoMaker, GuardedSwapWorker, check_btc_address,
+                            check_payout_address)
         from .node import wallet_password
         import os
         if self.cfg.mode == 'live':
             check_btc_address(self.cfg.maker.btc_receive_address)
         os.makedirs(self.cfg.swaps_dir, exist_ok=True)
-        self.engine = SwapEngine(self.node.wallet, self.node.network, self.cfg.swaps_dir)
+        self.engine = MakerSwapEngine(self.node.wallet, self.node.network, self.cfg.swaps_dir,
+                                      alert=self.alerts,
+                                      offer_seconds=self.cfg.maker.offer_minutes * 60,
+                                      password_getter=wallet_password)
+        check_payout_address(self.engine.extras, self.cfg.maker.btc_receive_address, self.alerts)
         self.orderbook = OrderBook()
         # The worker always runs: swaps already in progress must be
         # finished or refunded even in watch mode.
@@ -164,6 +212,54 @@ class Service:
         self.automaker = CappedAutoMaker(self.engine, self.orderbook, self.cfg, self.market)
         if self.cfg.mode == 'live':
             self.automaker.start()
+
+    # ------------------------------------------------------------ watchdog
+
+    @property
+    def stall_seconds(self) -> float:
+        m = self.cfg.maker
+        return 3 * m.refresh_seconds + m.refresh_timeout_seconds
+
+    def maker_stalled(self) -> bool:
+        """Live, but no refresh has finished for three intervals."""
+        if self.cfg.mode != 'live' or not self.automaker:
+            return False
+        last = self.automaker.last_refresh or self.maker_started_at
+        return last is not None and time.time() - last > self.stall_seconds
+
+    def _restart_automaker(self):
+        """Runs on the wallet's loop: replace a stuck Auto-Maker task."""
+        a = self.automaker
+        if a._task:
+            a._task.cancel()
+            a._task = None
+        a.start()
+
+    async def _watch_maker(self, check_seconds: float = 60):
+        """Restart a stalled Auto-Maker; if that does not help, exit.
+
+        On 2026-11-19 the Auto-Maker stopped refreshing while everything else
+        looked healthy, and the book stayed empty for five days. The platform
+        restarts the machine when the process exits.
+        """
+        restarted_at = None
+        while not self.stop.is_set():
+            await asyncio.sleep(check_seconds)
+            if not self.maker_stalled():
+                restarted_at = None
+                continue
+            if restarted_at is None:
+                log.error('maker stalled: no refresh for over %d s; restarting it',
+                          self.stall_seconds)
+                self.event('maker', 'Offers stopped refreshing; restarting the maker')
+                self.node.loop.call_soon_threadsafe(self._restart_automaker)
+                restarted_at = time.time()
+                self.maker_started_at = restarted_at
+            elif time.time() - restarted_at > self.stall_seconds:
+                log.critical('maker still stalled after a restart; exiting so the '
+                             'machine restarts')
+                logging.shutdown()
+                os._exit(1)
 
     def _my_offers(self) -> list:
         """Our posted offers, read from the dashboard thread without
@@ -197,6 +293,7 @@ class Service:
                'reserve_percent': self.cfg.maker.reserve_percent,
                'fee_percent': self.cfg.maker.fee_percent,
                'max_pending_per_taker': self.cfg.maker.max_pending_per_taker,
+               'alerts': self.alerts.recent(),
                'balance': None, 'offers': [], 'swaps': [], 'plan': []}
         if not self.engine:
             return out
@@ -239,15 +336,19 @@ class Service:
         }
         if self.automaker:
             out['last_refresh'] = self.automaker.last_refresh
+            out['stalled'] = self.maker_stalled()
+            if self.automaker.last_error:
+                out['refresh_error'] = self.automaker.last_error
             m = self.market.market if self.market else None
-            fresh = (m and m.mars_btc and m.price_age() is not None
-                     and m.price_age() <= self.cfg.max_price_age_seconds)
+            if self.automaker.paused:
+                out['paused'] = self.automaker.paused
             competing = [o['rate'] for o in self._public_offers() if not o['ours']]
             plan = policy.plan_offers(
-                market_rate=m.mars_btc if fresh else None,
+                market_rate=m.offer_rate(self.cfg.max_price_age_seconds) if m else None,
                 inventory_sat=inventory, locked_sat=locked,
                 daily_remaining_sat=self.automaker.get_remaining_daily_limit_sat(),
-                competing_rates=competing, maker=self.cfg.maker)
+                competing_rates=competing, maker=self.cfg.maker,
+                btc_fee_rate=self.automaker.fast_fee_rate())
             out['plan'] = [p.to_dict() for p in plan]
         return out
 
@@ -271,12 +372,16 @@ class Service:
         m = self.market.market if self.market else None
         now = time.time()
         ours = self._our_offer_ids()
-        return book.sorted_book([
-            book.public_offer(e, now=now, market_rate=m.mars_btc if m else None,
-                              mars_height=self.mars_height,
-                              btc_height=m.btc_height if m else None,
-                              taken=oid in self.taken, ours=oid in ours)
-            for oid, e in self.offers.items()])
+        offers = []
+        for oid, e in self.offers.items():
+            try:
+                offers.append(book.public_offer(
+                    e, now=now, market_rate=m.mars_btc if m else None,
+                    mars_height=self.mars_height, btc_height=m.btc_height if m else None,
+                    taken=oid in self.taken, ours=oid in ours))
+            except Exception as ex:          # one bad offer never breaks the snapshot
+                log.debug('skipping offer %s: %s', str(oid)[:12], ex)
+        return book.sorted_book(offers)
 
     async def _poll_book(self):
         while not self.stop.is_set():
@@ -297,10 +402,13 @@ class Service:
                 if oid not in self.taken:
                     self.event('offer_gone', f'Offer {oid[:8]} withdrawn or expired', offer=oid[:12])
             self.offers = merged
+            self._publish_alerts()
             await self._poll_acceptances()
             if self.automaker:
                 # Swap state belongs to Electrum's loop; change it there.
                 self.node.loop.call_soon_threadsafe(self.automaker.expire_stale_offers)
+                if self.cfg.mode == 'live':
+                    asyncio.run_coroutine_threadsafe(self.automaker.guard_offers(), self.node.loop)
             self._track_swaps()
             self.touch()
             try:
@@ -358,6 +466,7 @@ class Service:
         m = self.market.market if self.market else None
         offers = self._public_offers()
         maker = self.maker_status()
+        setup = self.setup_status(maker)          # from the exact figures
         return {
             'version': __version__,
             'revision': self.revision,
@@ -378,8 +487,8 @@ class Service:
             'book': offers,
             'depth': book.depth(offers),
             'timeline': policy.timeline(self.mars_height, m.btc_height if m else None),
-            'maker': maker,
-            'setup': self.setup_status(maker),
+            'maker': public_maker(maker),
+            'setup': setup,
             'events': list(self.events)[-60:],
         }
 
@@ -419,6 +528,7 @@ class Service:
                 'offer_minutes': self.cfg.maker.offer_minutes,
                 'refresh_seconds': self.cfg.maker.refresh_seconds,
                 'max_pending_per_taker': self.cfg.maker.max_pending_per_taker,
+                'max_unpaid_per_taker': self.cfg.maker.max_unpaid_per_taker,
                 'min_offer_mars': self.cfg.maker.min_offer_mars,
                 'max_offer_mars': self.cfg.maker.max_offer_mars,
             },
@@ -431,7 +541,7 @@ class Service:
     async def _wait_for_price(self, timeout: float):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self.stop.is_set():
-            if self.market.market.mars_btc:
+            if self.market.market.rate:
                 return True
             await asyncio.sleep(0.5)
         log.warning('no market price after %.0f s; the maker will retry at its next refresh', timeout)
@@ -441,7 +551,12 @@ class Service:
         timeout = aiohttp.ClientTimeout(total=20)
         self.session = aiohttp.ClientSession(timeout=timeout,
                                              headers={'User-Agent': f'atomicswapd/{__version__}'})
-        self.market = MarketFeed(self.session)
+        cfg = self.cfg
+        self.market = MarketFeed(self.session, max_age=cfg.max_price_age_seconds,
+                                 max_spread_percent=cfg.price_max_spread_percent,
+                                 jump_percent=cfg.price_jump_percent,
+                                 jump_window_sec=cfg.price_jump_window_minutes * 60,
+                                 jump_pause_sec=cfg.price_jump_pause_minutes * 60)
         self.market.on_btc_block = self._on_btc_block
         tasks = [asyncio.create_task(r.run(self.stop)) for r in self.relays]
         tasks.append(asyncio.create_task(self.market.run(self.stop, self.cfg.market_seconds)))
@@ -451,6 +566,8 @@ class Service:
         await self.start_maker()
         tasks.append(asyncio.create_task(self._poll_book()))
         tasks.append(asyncio.create_task(self._poll_history()))
+        if self.cfg.mode == 'live' and self.node:
+            tasks.append(asyncio.create_task(self._watch_maker()))
         try:
             await self.stop.wait()
         finally:

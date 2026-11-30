@@ -213,10 +213,17 @@ def schemas() -> dict:
                 'btc_per_mars': _n('number'), 'sats_per_mars': _n('number'),
                 'usd_per_mars': _n('number'), 'usd_per_btc': _n('number'),
                 'usd_per_mars_source': STR, 'usd_per_btc_source': STR,
+                'btc_per_mars_source': STR,
+                'btc_per_mars_sources_used': {'type': 'array', 'items': STR},
+                'offers_paused_because': {
+                    'type': ['string', 'null'],
+                    'description': 'Why the maker prices no offers now: too few price sources '
+                                   'agree, or the price just jumped. Null when it prices them.'},
                 'updated_at': _n('string'), 'updated_at_unix': _n('integer'),
                 'age_seconds': _n('integer'),
                 'fresh': {'type': 'boolean',
-                          'description': 'The maker prices offers only from a fresh price.'},
+                          'description': 'The maker prices offers only from a fresh price that '
+                                         'at least two sources agree on.'},
                 'max_age_seconds': INT}),
             'chains': _obj({
                 'marscoin': _obj({

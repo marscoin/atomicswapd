@@ -24,7 +24,7 @@ Either both sides happen or neither does. The shorter Bitcoin refund protects th
 ## What the daemon does
 
 - Runs an Electrum-Mars wallet without a GUI and drives its swap engine: posting offers, locking MARS, claiming BTC, refunding stalled swaps.
-- Watches Bitcoin through mempool.space's public API, so no Bitcoin node is needed. A second source checked before each claim is planned.
+- Watches Bitcoin through mempool.space's public API, so no Bitcoin node is needed, and broadcasts claims through both mempool.space and Blockstream. A second source checked before each claim is planned.
 - Publishes a read-only JSON API and a public dashboard: the live order book, inventory, and every completed swap with links to both transactions, plus success and refund rates.
 - Planned: a chat agent that answers questions about the market and explains why a swap is waiting. **The public agent will be read-only.** It cannot change limits or touch the wallet.
 
@@ -33,11 +33,16 @@ Either both sides happen or neither does. The shorter Bitcoin refund protects th
 These are requirements, not settings:
 
 - **Maker locks first, always.** The maker locks MARS only after seeing a valid acceptance, and claims BTC only after the buyer's lockbox is funded. If a Bitcoin API is down or lies, the worst case is a stalled swap and a refund. Swapping the order (buyer locks first) would let a lying API cost the maker real MARS, so it stays this way while there's no Bitcoin node.
-- **No late claims.** The maker never claims BTC within 3 blocks of the buyer's refund.
+- **No late locks, no late claims.** The maker locks MARS only for acceptances with at least 16 Bitcoin blocks left before the buyer's refund opens, and claims the BTC only with at least 12 left. The claim pays the fastest fee, signals replace-by-fee and is replaced with a higher fee every block until it confirms (it pays your payout address, so CPFP is impossible). A swap counts as done only once the claim has 6 confirmations; a competing spend of the Bitcoin contract raises an alert.
+- **One lock per swap.** The MARS lock is signed and saved before it is broadcast, and only that same transaction is ever re-sent. Nothing is funded where the contract address already holds coins, and a refund takes back every output at the address. Every claim and refund signs the amount really in the contract.
 - **Bounded exposure.**
-  - At most 30% of inventory locked in pending swaps at once.
-  - One pending swap per buyer (per ElectrumX client tag).
+  - At most 30% of inventory locked in pending swaps at once, and the daily limit, both checked again right before each lock.
+  - One pending swap per buyer (per ElectrumX client tag), and one lock not yet paid for; buyers on relays without tags share one allowance. An unpaid lock is reported to the relays as soon as the buyer's pay window closes.
+  - Acceptances are read only from the relays in the configuration, and only if they arrived before the offer expired.
   - Small offers by default, with bigger limits for buyers who have completed swaps before.
+- **Alerts.** Anything the operator must act on (a competing spend of a claim, a lost claim, a changed payout address) is logged at CRITICAL, shown in the activity feed and listed under `maker.alerts` in `/api/snapshot`.
+- **Prices from sources that agree.** Offers are priced from price.marscoin.org (over mempool.space's BTC price), CoinGecko and CoinPaprika, and only while at least two of them are fresh and within 15% of each other. After the price moves more than 10% within 15 minutes, offers pause for 30 minutes. While paused, posted offers are withdrawn; `.market.problem` says why. An optional floor (`floor_sats_per_mars`) is never undercut.
+- **Only offers worth claiming.** An offer whose Bitcoin claim would cost more than 20% of its BTC amount at the current fastest fee (`max_claim_fee_percent`) is not posted, and is withdrawn if fees rise. Small offers stay up while fees are low.
 - **No raw IP addresses.** Abuse limits use the keyed client tags the relay servers provide.
 - **Hot wallet only.** The daemon holds only the inventory it is selling. Profits are swept out.
 - **The operator interface is private** and separate from anything the public can reach.
@@ -157,7 +162,7 @@ Within a minute your offers appear in the order book, marked **OURS**, and `atom
 | Stage `needs_wallet` after creating one | The daemon opens the wallet at start. `fly apps restart`. |
 | Stage `wallet_error` | Usually a different `ATOMICSWAPD_WALLET_PASSWORD` than the wallet was created with. Don't create a new wallet over the old one. |
 | `needs_funds` although you sent MARS | Wait for a block, and for the sync to finish. Below 667 MARS nothing is posted with the default 30% cap. |
-| Live, but no offers | Check `.market.error` in `/api/snapshot`. Without a fresh price the maker posts nothing, by design. |
+| Live, but no offers | Check `.market.error` in `/api/snapshot`. Without a fresh price that two sources agree on the maker posts nothing, by design. |
 
 ### With Docker anywhere
 
@@ -183,7 +188,26 @@ Put it behind HTTPS (Caddy, nginx or a tunnel) if the dashboard is public.
 - **Keep the seed offline.** The server holds the wallet file and its password, so it can always spend; the seed is how you recover elsewhere.
 - **Keep the hot wallet small.** The exposure cap limits what is locked in swaps at once; anything in the wallet is at risk if the server is compromised.
 - **Withdraw profits.** BTC goes straight to your payout address; move surplus MARS out with any Electrum-Mars wallet restored from the seed. Stop the maker first: `ATOMICSWAPD_MODE=watch`.
-- **Back up the volume** if you can. The swap database lets a restarted maker finish swaps in progress.
+- **Back up the swap database** regularly, and keep copies off the machine. See [Backups](#backups).
+
+### Backups
+
+Each swap's private key and secret are derived from the wallet seed, mixed with the swap's key index, its Marscoin height and its random id. The swap database keeps those three, never the key or the secret. So:
+
+| You have | You can |
+|---|---|
+| The seed | Restore the wallet's MARS in any Electrum-Mars wallet. Not the swaps in progress: each contract also needs the buyer's public key and both refund heights, which only the swap database holds. |
+| The seed and the swap database | Finish or refund every swap: put the database at `/data/electrum/atomic_swaps/atomic_swaps.db`, restore the wallet with `atomicswapd wallet restore --seed-file <file>` (then delete the file), and start the daemon. |
+| Only the swap database | Nothing to spend. Swaps made before key derivation (before this version) still hold their keys in the database until they finish, so treat older copies as secret. |
+
+Copy the database while the maker runs (SQLite's backup API, so the copy is consistent), then fetch it:
+
+```sh
+fly ssh console -a <app> -C "atomicswapd backup /data/backup/swaps-$(date +%F).db"
+fly ssh sftp get /data/backup/swaps-$(date +%F).db -a <app>
+```
+
+Do this daily, before every deploy or volume change, and whenever `.maker.swaps` shows a swap in `mars_locked` or `btc_locked`. Fly also snapshots volumes daily (`fly volumes snapshots list <volume>`), but a snapshot lives in the same place as the machine; keep your own copies elsewhere.
 
 ### Configuration
 
