@@ -104,6 +104,11 @@ class Service:
         self.revision += 1
         self.changed.set()
 
+    def _publish_alerts(self):
+        """Alerts raised on the wallet's thread, into the activity feed."""
+        for a in self.alerts.take_new():
+            self.event('alert', a['text'], alert=a['kind'])
+
     def _on_mars_tip(self, relay: Relay):
         h = relay.tip_height
         if h and (self._mars_height is None or h > self._mars_height):
@@ -157,7 +162,8 @@ class Service:
     def _create_maker(self):
         from electrum_mars.plugins.atomic_swap.orderbook import OrderBook
         from .engine import MakerSwapEngine
-        from .maker import CappedAutoMaker, GuardedSwapWorker, check_btc_address
+        from .maker import (CappedAutoMaker, GuardedSwapWorker, check_btc_address,
+                            check_payout_address)
         from .node import wallet_password
         import os
         if self.cfg.mode == 'live':
@@ -167,6 +173,7 @@ class Service:
                                       alert=self.alerts,
                                       offer_seconds=self.cfg.maker.offer_minutes * 60,
                                       password_getter=wallet_password)
+        check_payout_address(self.engine.extras, self.cfg.maker.btc_receive_address, self.alerts)
         self.orderbook = OrderBook()
         # The worker always runs: swaps already in progress must be
         # finished or refunded even in watch mode.
@@ -361,8 +368,7 @@ class Service:
                 if oid not in self.taken:
                     self.event('offer_gone', f'Offer {oid[:8]} withdrawn or expired', offer=oid[:12])
             self.offers = merged
-            for a in self.alerts.take_new():
-                self.event('alert', a['text'], alert=a['kind'])
+            self._publish_alerts()
             await self._poll_acceptances()
             if self.automaker:
                 # Swap state belongs to Electrum's loop; change it there.

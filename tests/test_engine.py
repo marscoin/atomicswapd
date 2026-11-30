@@ -627,3 +627,34 @@ os._exit(0)
     out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
                          timeout=120, env=env)
     assert 'RESULT True True' in out.stdout, out.stderr[-2000:]
+
+
+# ---------------------------------------------------------------- M8: payout address
+
+def test_a_changed_payout_address_raises_an_alert(engine):
+    from atomicswapd.alerts import Alerts
+    from atomicswapd.maker import check_payout_address
+    alerts = Alerts()
+    a = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq'
+    b = 'bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297'
+    assert not check_payout_address(engine.extras, a, alerts)     # first one seen
+    assert not check_payout_address(engine.extras, a, alerts)
+    assert alerts.recent() == []
+    assert check_payout_address(engine.extras, b, alerts)
+    [alert] = alerts.take_new()
+    assert alert['kind'] == 'payout_address_changed' and alert['old'] == a and alert['new'] == b
+    assert not check_payout_address(engine.extras, b, alerts)     # once per change
+    # Survives a restart: it is kept in the swap database.
+    again = MakerSwapEngine(FakeWallet(), FakeNetwork(), os.path.dirname(engine.db.db_path))
+    assert check_payout_address(again.extras, a, alerts)
+
+
+def test_alerts_reach_the_activity_feed_and_the_snapshot():
+    from types import SimpleNamespace
+    from atomicswapd.service import Service
+    svc = Service(Config())
+    svc.alerts('claim_conflict', 'Swap abcd: the BTC contract was spent by someone else')
+    svc._publish_alerts()
+    assert svc.events[-1]['kind'] == 'alert'
+    svc.node = SimpleNamespace(status=lambda: {'wallet_ready': False})
+    assert svc.maker_status()['alerts'][0]['kind'] == 'claim_conflict'

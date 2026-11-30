@@ -73,6 +73,27 @@ def check_btc_address(address: str) -> str:
     return address
 
 
+def check_payout_address(extras, address: str, alert) -> bool:
+    """Remember the BTC payout address; alert when it differs from the last
+    one seen. It comes from the config or a secret, so a change nobody
+    meant (a leaked deploy token, a mistyped secret) would send every new
+    swap's BTC elsewhere. Returns True if it changed."""
+    address = (address or '').strip()
+    if not address:
+        return False
+    last = extras.meta('payout_address')
+    if address == last:
+        return False
+    extras.set_meta('payout_address', address)
+    if last:
+        alert('payout_address_changed',
+              f'The BTC payout address changed from {last} to {address}. New swaps pay the new '
+              'one. If nobody meant to change ATOMICSWAPD_BTC_ADDRESS or the config, set '
+              'ATOMICSWAPD_MODE=watch now and check.', old=last, new=address)
+        return True
+    return False
+
+
 def is_committed(swap: SwapData) -> bool:
     """MARS locked, or about to be locked for an accepted offer."""
     if swap.role != SwapRole.MAKER.value:
