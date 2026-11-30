@@ -271,6 +271,21 @@ class GuardedSwapWorker(SwapWorker):
         self.tags = TakerTags(os.path.join(cfg.swaps_dir, 'taker_tags.json'))
         self._busy_logged = set()
 
+    async def _advance_maker(self, swap: SwapData):
+        if swap.state == SwapState.MARS_LOCKED.value:
+            return await self._advance_mars_locked(swap)
+        return await super()._advance_maker(swap)
+
+    async def _advance_mars_locked(self, swap: SwapData):
+        """MARS is locked: wait for the buyer's BTC lock to confirm, then
+        record it with the amount really locked (what the claim signs)."""
+        if not swap.btc_htlc_address:
+            return
+        found = await self.engine.btc_monitor.check_htlc_funded(
+            swap.btc_htlc_address, swap.btc_amount_sat, min_confirmations=1)
+        if found:
+            await self.engine.record_btc_funding(swap.swap_id, found)
+
     async def _check_for_acceptance(self, swap: SwapData) -> Optional[dict]:
         acceptance = await super()._check_for_acceptance(swap)
         if not acceptance:

@@ -154,14 +154,14 @@ class Service:
 
     def _create_maker(self):
         from electrum_mars.plugins.atomic_swap.orderbook import OrderBook
-        from electrum_mars.plugins.atomic_swap.swap_engine import SwapEngine
+        from .engine import MakerSwapEngine
         from .maker import CappedAutoMaker, GuardedSwapWorker, check_btc_address
         from .node import wallet_password
         import os
         if self.cfg.mode == 'live':
             check_btc_address(self.cfg.maker.btc_receive_address)
         os.makedirs(self.cfg.swaps_dir, exist_ok=True)
-        self.engine = SwapEngine(self.node.wallet, self.node.network, self.cfg.swaps_dir)
+        self.engine = MakerSwapEngine(self.node.wallet, self.node.network, self.cfg.swaps_dir)
         self.orderbook = OrderBook()
         # The worker always runs: swaps already in progress must be
         # finished or refunded even in watch mode.
