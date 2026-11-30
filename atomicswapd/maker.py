@@ -449,6 +449,9 @@ class CappedAutoMaker(AutoMaker):
             conn.close()
         if n:
             log.info('pruned %d expired offers that never had a buyer', n)
+            prune_extras = getattr(getattr(self.engine, 'extras', None), 'prune', None)
+            if prune_extras:
+                prune_extras()
         return n
 
 

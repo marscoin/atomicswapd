@@ -18,23 +18,33 @@ This subclass changes how the maker side handles money:
 The claim can't be sped up with CPFP: it pays the operator's payout
 address, for which the maker has no key. Hence replace-by-fee.
 
+Per-swap keys and secrets are derived from the wallet seed (SwapKeys), not
+drawn at random and stored: the database holds only what is needed to
+derive them again. Seed plus database restores every swap; the seed alone
+can't, because each contract also needs the buyer's public key and both
+refund heights, which only the database holds.
+
 What the maker needs to remember beyond Electrum-Mars's SwapData lives in
 its own table of the same database file, so one backup covers both.
 """
 
 import contextlib
+import hashlib
+import hmac
 import json
 import logging
 import math
+import os
 import sqlite3
 import time
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
-from electrum_mars import bitcoin
+from electrum_mars import bitcoin, ecc
 from electrum_mars.atomic_swap_htlc import (
-    btc_address_to_scriptpubkey, create_funding_tx, create_refund_tx)
+    MARS_MAKER_TIMELOCK_BLOCKS, btc_address_to_scriptpubkey, create_funding_tx, create_refund_tx)
+from electrum_mars.bip32 import BIP32Node
 from electrum_mars.btc_monitor import BtcMonitor
-from electrum_mars.crypto import sha256
+from electrum_mars.crypto import hash_160, sha256
 from electrum_mars.plugins.atomic_swap.swap_engine import (
     SwapData, SwapEngine, SwapRole, SwapState)
 from electrum_mars.transaction import (
@@ -54,6 +64,12 @@ BTC_DUST_SAT = 330                # the largest standard dust limit (P2TR)
 CLAIM_FEE_STEP = 1.25             # fee rate multiplier for each replacement
 CLAIM_FEE_CAP_SHARE = 0.5         # a claim never pays more than half the BTC in fees
 BROADCASTERS = ('https://mempool.space/api', 'https://blockstream.info/api')
+
+# Per-swap keys: below the wallet's account key (Electrum's segwit seed puts
+# it at m/0'), apart from the wallet's own m/0/* and m/1/* chains. The
+# phone wallet uses m/1017'/0'/i' from its seed for taker keys.
+MAKER_KEY_PATH = "m/1017'/1'"
+KEY_DOMAIN = b'atomicswapd maker swap v1'
 
 
 def p2wsh_script(witness_script: bytes) -> bytes:
@@ -78,6 +94,53 @@ def contract_output_value(raw_tx: str, txid: str, vout: int, witness_script: byt
     if bytes(out.scriptpubkey) != p2wsh_script(witness_script):
         raise ValueError('the output does not pay the contract')
     return out.value
+
+
+class KeyDerivationUnavailable(Exception):
+    """The wallet has no BIP32 private key to derive swap keys from."""
+
+
+class SwapKeys:
+    """Per-swap private keys and secrets derived from the wallet seed.
+
+    For a swap with key index ``i``, created at Marscoin height ``h``,
+    with id ``swap_id``:
+
+        I = HMAC-SHA512(k || c, KEY_DOMAIN || i || h || swap_id)
+        private key = I[0:32], secret (preimage) = I[32:64]
+
+    where k and c are the private key and chain code of MAKER_KEY_PATH
+    below the wallet's account key. The swap id is random and the height
+    moves on, so even a key index restored from an older backup never
+    repeats a key or a secret; the engine also refuses any it has used.
+    """
+
+    def __init__(self, wallet, password_getter: Optional[Callable] = None):
+        self.wallet = wallet
+        self.password_getter = password_getter or (lambda: None)
+        self._root: Optional[bytes] = None
+
+    def available(self) -> bool:
+        ks = getattr(self.wallet, 'keystore', None)
+        return hasattr(ks, 'get_master_private_key') and not ks.is_watching_only()
+
+    def _root_key(self) -> bytes:
+        if self._root is None:
+            if not self.available():
+                raise KeyDerivationUnavailable('the wallet has no BIP32 private key')
+            xprv = self.wallet.keystore.get_master_private_key(self.password_getter())
+            node = BIP32Node.from_xkey(xprv).subkey_at_private_derivation(MAKER_KEY_PATH)
+            self._root = node.eckey.get_secret_bytes() + node.chaincode
+        return self._root
+
+    def derive(self, index: int, height: int, swap_id: str) -> Tuple[bytes, bytes, bytes]:
+        """(private key, compressed public key, preimage)."""
+        msg = (KEY_DOMAIN + index.to_bytes(8, 'big') + height.to_bytes(8, 'big')
+               + bytes.fromhex(swap_id))
+        out = hmac.new(self._root_key(), msg, hashlib.sha512).digest()
+        privkey, preimage = out[:32], out[32:]
+        pubkey = ecc.ECPrivkey(privkey).get_public_key_bytes(compressed=True)
+        return privkey, pubkey, preimage
 
 
 class SwapExtras:
@@ -129,6 +192,26 @@ class SwapExtras:
         with self._conn() as c:
             c.execute('INSERT OR REPLACE INTO maker_meta (key, value) VALUES (?, ?)',
                       (key, json.dumps(value)))
+
+    def key_used(self, pubkey: str, payment_hash160: str) -> bool:
+        """Is this key or secret hash already in a swap?"""
+        with self._conn() as c:
+            return c.execute(
+                "SELECT 1 FROM swaps WHERE json_extract(data, '$.my_pubkey') = ? "
+                "OR json_extract(data, '$.payment_hash160') = ? LIMIT 1",
+                (pubkey, payment_hash160)).fetchone() is not None
+
+    def take_key_index(self) -> int:
+        """The next per-swap key index, recorded as used before it is returned."""
+        with self._conn() as c:
+            row = c.execute("SELECT value FROM maker_meta WHERE key = 'next_key_index'").fetchone()
+            stored = json.loads(row[0]) if row else 0
+            highest = c.execute("SELECT MAX(json_extract(data, '$.key.index')) "
+                                "FROM maker_extras").fetchone()[0]
+            index = max(stored, (highest + 1) if highest is not None else 0)
+            c.execute("INSERT OR REPLACE INTO maker_meta (key, value) VALUES ('next_key_index', ?)",
+                      (json.dumps(index + 1),))
+        return index
 
     def prune(self) -> int:
         """Forget extras of swaps that are no longer in the database."""
@@ -237,10 +320,12 @@ class MakerSwapEngine(SwapEngine):
     """Electrum-Mars's swap engine with the maker's rules on top."""
 
     def __init__(self, wallet, network, data_dir: str, *, alert: Callable = log_only,
-                 offer_seconds: Optional[float] = None):
+                 offer_seconds: Optional[float] = None,
+                 password_getter: Optional[Callable] = None):
         super().__init__(wallet, network, data_dir)
         self.btc_monitor = MakerBtcMonitor()
         self.extras = SwapExtras(self.db.db_path)
+        self.keys = SwapKeys(wallet, password_getter)
         self.alert = alert
         self.offer_seconds = offer_seconds
         # async (swap) -> (problem, final): the worker's limits, checked
@@ -250,17 +335,63 @@ class MakerSwapEngine(SwapEngine):
     def create_maker_swap(self, mars_amount_sat: int, btc_amount_sat: int,
                           current_mars_height: int,
                           btc_receive_address: Optional[str] = None) -> SwapData:
-        swap = super().create_maker_swap(mars_amount_sat, btc_amount_sat,
-                                         current_mars_height, btc_receive_address)
+        """A new offer's swap, with its key and secret derived from the seed.
+
+        Only the derivation inputs are stored (index, height; the swap id is
+        the row's key), never the key or the secret.
+        """
+        if not self.keys.available():
+            log.warning('the wallet has no BIP32 key: this swap\'s key and secret are random '
+                        'and stored in the swap database')
+            swap = super().create_maker_swap(mars_amount_sat, btc_amount_sat,
+                                             current_mars_height, btc_receive_address)
+        else:
+            swap = self._create_derived_swap(mars_amount_sat, btc_amount_sat,
+                                             current_mars_height, btc_receive_address)
         if self.offer_seconds:
             # When the offer posted with this swap expires (the Auto-Maker
             # sets the same lifetime); later acceptances are refused.
             self.extras.update(swap.swap_id, offer_expires_at=swap.created_at + self.offer_seconds)
         return swap
 
-    def swap_secrets(self, swap: SwapData):
-        """(preimage, private key) of a maker swap."""
-        return bfh(swap.preimage), bfh(swap.my_privkey)
+    def _create_derived_swap(self, mars_amount_sat, btc_amount_sat, height, btc_receive_address):
+        swap_id = os.urandom(16).hex()
+        for _ in range(5):
+            index = self.extras.take_key_index()
+            _, pubkey, preimage = self.keys.derive(index, height, swap_id)
+            payment_hash = hash_160(preimage)
+            if not self.extras.key_used(pubkey.hex(), payment_hash.hex()):
+                break
+            log.error('swap key %d at height %d is already in use; taking the next one', index, height)
+        else:
+            raise Exception('could not derive an unused swap key')
+        swap = SwapData(
+            swap_id=swap_id, role=SwapRole.MAKER.value, state=SwapState.CREATED.value,
+            mars_amount_sat=mars_amount_sat, btc_amount_sat=btc_amount_sat,
+            rate=btc_amount_sat / mars_amount_sat if mars_amount_sat else 0,
+            payment_hash160=payment_hash.hex(), my_pubkey=pubkey.hex(),
+            mars_locktime=height + MARS_MAKER_TIMELOCK_BLOCKS,
+            btc_receive_address=btc_receive_address, created_at=time.time())
+        # The derivation record first: a swap row never exists without it.
+        self.extras.update(swap_id, key={'v': 1, 'index': index, 'height': height})
+        self.db.save(swap)
+        log.info('created maker swap %s: %d MARS sat for %d BTC sat (key %d)',
+                 swap_id[:8], mars_amount_sat, btc_amount_sat, index)
+        return swap
+
+    def swap_secrets(self, swap: SwapData) -> Tuple[bytes, bytes]:
+        """(preimage, private key) of a maker swap: derived from the seed,
+        or, for swaps made before derivation, as stored."""
+        if swap.preimage and swap.my_privkey:
+            return bfh(swap.preimage), bfh(swap.my_privkey)
+        key = self.extras.get(swap.swap_id).get('key')
+        if not key:
+            raise Exception(f'swap {swap.swap_id[:8]}: no key on record')
+        privkey, pubkey, preimage = self.keys.derive(key['index'], key['height'], swap.swap_id)
+        if pubkey.hex() != swap.my_pubkey or hash_160(preimage).hex() != swap.payment_hash160:
+            raise Exception(f'swap {swap.swap_id[:8]}: the wallet\'s keys do not match this swap '
+                            '(a different seed?)')
+        return preimage, privkey
 
     # ---------------------------------------------------------------- amounts
 

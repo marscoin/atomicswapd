@@ -1,6 +1,7 @@
 """The maker's swap engine and worker, on real transactions over fake networks."""
 
 import asyncio
+import os
 
 import pytest
 
@@ -8,7 +9,7 @@ from electrum_mars.plugins.atomic_swap.swap_engine import SwapEngine
 from electrum_mars.util import bfh
 
 from atomicswapd.config import Config, Maker
-from atomicswapd.engine import MakerSwapEngine
+from atomicswapd.engine import MakerSwapEngine, SwapKeys
 from atomicswapd.maker import GuardedSwapWorker
 
 from swapfakes import (COIN, FakeBtc, FakeNetwork, FakeWallet, maker_swap,
@@ -460,3 +461,169 @@ def test_a_buyer_who_paid_is_not_reported(engine, cfg):
     btc.down = True
     run(worker_for(engine, cfg)._advance_maker(swap))
     assert relay.reported == []
+
+
+# ---------------------------------------------------------------- M4: keys from the seed
+
+def new_offer(engine, height=MARS_HEIGHT):
+    return engine.create_maker_swap(100 * COIN, 50_000, height, 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq')
+
+
+def test_new_swaps_store_no_key_or_secret(engine, cfg):
+    swap = new_offer(engine)
+    assert swap.my_privkey is None and swap.preimage is None
+    preimage, privkey = engine.swap_secrets(swap)
+    from electrum_mars import ecc
+    from electrum_mars.crypto import hash_160
+    assert ecc.ECPrivkey(privkey).get_public_key_bytes(True).hex() == swap.my_pubkey
+    assert hash_160(preimage).hex() == swap.payment_hash160
+    with open(engine.db.db_path, 'rb') as f:
+        stored = f.read()
+    for secret in (privkey, preimage):
+        assert secret.hex().encode() not in stored and secret not in stored
+
+
+def test_seed_and_database_restore_a_swap(engine, cfg):
+    """A new machine with the same seed and a copy of the database can
+    finish the swap: claim the BTC with the same key and secret."""
+    import shutil
+    swap = new_offer(engine)
+    original = engine.swap_secrets(swap)
+    restored_dir = cfg.swaps_dir + '-restored'
+    shutil.copytree(cfg.swaps_dir, restored_dir)
+    same_seed = FakeWallet()
+    same_seed.keystore = engine.wallet.keystore
+    restored = MakerSwapEngine(same_seed, FakeNetwork(), restored_dir)
+    assert restored.swap_secrets(restored.get_swap(swap.swap_id)) == original
+    other_seed = MakerSwapEngine(FakeWallet(), FakeNetwork(), restored_dir)
+    with pytest.raises(Exception, match='do not match'):
+        other_seed.swap_secrets(other_seed.get_swap(swap.swap_id))
+
+
+def test_a_key_counter_from_an_old_backup_never_repeats_a_secret(engine, cfg, monkeypatch):
+    first = new_offer(engine)
+    assert engine.extras.get(first.swap_id)['key']['index'] == 0
+    # Restore an old database: the counter goes back, and even the same
+    # swap id and height come up again.
+    engine.extras.set_meta('next_key_index', 0)
+    with engine.extras._conn() as c:
+        c.execute("UPDATE maker_extras SET data = json_set(data, '$.key.index', -1)")
+    from atomicswapd import engine as engine_mod
+    monkeypatch.setattr(engine_mod.os, 'urandom', lambda n: bytes.fromhex(first.swap_id))
+    with engine.extras._conn() as c:          # the swap id must be free again
+        c.execute('DELETE FROM swaps')
+    engine.db.save(first)
+    second = new_offer(engine)
+    assert second.my_pubkey != first.my_pubkey
+    assert second.payment_hash160 != first.payment_hash160
+    assert engine.extras.get(second.swap_id)['key']['index'] == 1
+
+
+def test_an_encrypted_wallet_derives_with_its_password(cfg):
+    wallet = FakeWallet(password='correct horse')
+    good = MakerSwapEngine(wallet, FakeNetwork(), cfg.swaps_dir, password_getter=lambda: 'correct horse')
+    swap = new_offer(good)
+    assert good.swap_secrets(swap)
+    bad = MakerSwapEngine(wallet, FakeNetwork(), cfg.swaps_dir, password_getter=lambda: 'wrong')
+    with pytest.raises(Exception):
+        bad.swap_secrets(swap)
+
+
+def test_swaps_with_stored_keys_keep_working(engine, cfg):
+    """Swaps made before derivation keep their stored key and secret."""
+    swap = locked(engine)
+    assert swap.my_privkey and swap.preimage
+    run(worker_for(engine, cfg)._advance_maker(swap))
+    raw = claims(engine, swap)[0]['raw']
+    assert witness_items(raw)[1] == bfh(swap.preimage)
+    assert signature_valid(raw, 0, swap.btc_amount_sat, bfh(swap.btc_htlc_script), bfh(swap.my_pubkey))
+
+
+def test_a_derived_swap_claims_and_refunds(engine, cfg):
+    """The whole maker path for a swap whose key lives only in the seed."""
+    from electrum_mars.atomic_swap_htlc import Chain, create_htlc_script, htlc_to_p2wsh_address
+    offer_swap = new_offer(engine)
+    preimage, _ = engine.swap_secrets(offer_swap)
+    taker = bfh('02' + '33' * 32)
+    s = engine.get_swap(offer_swap.swap_id)
+    btc_script = create_htlc_script(bfh(s.payment_hash160), bfh(s.my_pubkey), taker, BTC_HEIGHT + 24)
+    s.peer_pubkey, s.state = taker.hex(), 'mars_locked'
+    s.btc_htlc_script = btc_script.hex()
+    s.btc_htlc_address = htlc_to_p2wsh_address(btc_script, Chain.BTC)
+    s.btc_locktime = BTC_HEIGHT + 24
+    mars_script = create_htlc_script(bfh(s.payment_hash160), taker, bfh(s.my_pubkey), s.mars_locktime)
+    s.mars_htlc_script = mars_script.hex()
+    s.mars_htlc_address = htlc_to_p2wsh_address(mars_script, Chain.MARS)
+    s.mars_funding_txid = engine.network.fund(s.mars_htlc_address, s.mars_amount_sat, height=1)
+    engine.db.save(s)
+    engine.btc_monitor.fund(s.btc_htlc_address, 50_000)
+    w = worker_for(engine, cfg)
+    run(w._advance_maker(engine.get_swap(s.swap_id)))           # BTC lock recorded
+    run(w._advance_maker(engine.get_swap(s.swap_id)))           # claim
+    raw = claims(engine, s)[0]['raw']
+    assert witness_items(raw)[1] == preimage
+    assert signature_valid(raw, 0, 50_000, btc_script, bfh(s.my_pubkey))
+    refund = run(engine.refund_mars_htlc(s.swap_id))
+    assert signature_valid(engine.network.txs[refund[0]], 0, s.mars_amount_sat, mars_script,
+                           bfh(s.my_pubkey))
+
+
+def test_backup_copies_the_database(engine, cfg, tmp_path, capsys):
+    from atomicswapd.__main__ import _backup
+    new_offer(engine)
+    target = tmp_path / 'backup' / 'swaps.db'
+    _backup(cfg, str(target))
+    assert 'Copied 1 swap record' in capsys.readouterr().out
+    import sqlite3
+    conn = sqlite3.connect(target)
+    assert conn.execute('SELECT COUNT(*) FROM maker_extras').fetchone()[0] == 1
+    conn.close()
+    with pytest.raises(SystemExit):
+        _backup(cfg, str(target))           # never overwrites
+
+
+def test_a_wallet_restored_from_the_seed_derives_the_same_swap_keys(tmp_path):
+    """Create a wallet, restore it from its seed elsewhere: the same swap keys.
+
+    Runs in its own process: Electrum's wallet code starts a global event
+    loop that would outlive the test."""
+    import subprocess
+    import sys
+    script = tmp_path / 'restore.py'
+    script.write_text(f"""
+import os, sys
+from atomicswapd import node
+from atomicswapd.config import Config
+from atomicswapd.engine import SwapKeys
+from electrum_mars.storage import WalletStorage
+from electrum_mars.wallet import Wallet
+from electrum_mars.wallet_db import WalletDB
+
+def open_wallet(cfg):
+    storage = WalletStorage(cfg.wallet_path)
+    storage.decrypt('pw')
+    return Wallet(WalletDB(storage.read(), manual_upgrades=False), storage,
+                  config=node.electrum_config(cfg))
+
+first = Config(data_dir={str(tmp_path / 'a')!r})
+seed = node.create_wallet(first, 'pw')['seed']
+with open({str(tmp_path / 'seed.txt')!r}, 'w') as f:
+    f.write(seed + '\\n')
+second = Config(data_dir={str(tmp_path / 'b')!r})
+node.restore_wallet(second, 'pw', {str(tmp_path / 'seed.txt')!r})
+a, b = (SwapKeys(open_wallet(c), lambda: 'pw') for c in (first, second))
+same = a.derive(7, 3000000, 'ab' * 16) == b.derive(7, 3000000, 'ab' * 16)
+with open({str(tmp_path / 'bad.txt')!r}, 'w') as f:
+    f.write('xpub661MyMwAqRbcF')
+try:
+    node.restore_wallet(Config(data_dir={str(tmp_path / 'c')!r}), 'pw', {str(tmp_path / 'bad.txt')!r})
+    refused = False
+except SystemExit:
+    refused = True
+print('RESULT', same, refused, flush=True)
+os._exit(0)
+""")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                         timeout=120, env=env)
+    assert 'RESULT True True' in out.stdout, out.stderr[-2000:]

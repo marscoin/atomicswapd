@@ -185,7 +185,26 @@ Put it behind HTTPS (Caddy, nginx or a tunnel) if the dashboard is public.
 - **Keep the seed offline.** The server holds the wallet file and its password, so it can always spend; the seed is how you recover elsewhere.
 - **Keep the hot wallet small.** The exposure cap limits what is locked in swaps at once; anything in the wallet is at risk if the server is compromised.
 - **Withdraw profits.** BTC goes straight to your payout address; move surplus MARS out with any Electrum-Mars wallet restored from the seed. Stop the maker first: `ATOMICSWAPD_MODE=watch`.
-- **Back up the volume** if you can. The swap database lets a restarted maker finish swaps in progress.
+- **Back up the swap database** regularly, and keep copies off the machine. See [Backups](#backups).
+
+### Backups
+
+Each swap's private key and secret are derived from the wallet seed, mixed with the swap's key index, its Marscoin height and its random id. The swap database keeps those three, never the key or the secret. So:
+
+| You have | You can |
+|---|---|
+| The seed | Restore the wallet's MARS in any Electrum-Mars wallet. Not the swaps in progress: each contract also needs the buyer's public key and both refund heights, which only the swap database holds. |
+| The seed and the swap database | Finish or refund every swap: put the database at `/data/electrum/atomic_swaps/atomic_swaps.db`, restore the wallet with `atomicswapd wallet restore --seed-file <file>` (then delete the file), and start the daemon. |
+| Only the swap database | Nothing to spend. Swaps made before key derivation (before this version) still hold their keys in the database until they finish, so treat older copies as secret. |
+
+Copy the database while the maker runs (SQLite's backup API, so the copy is consistent), then fetch it:
+
+```sh
+fly ssh console -a <app> -C "atomicswapd backup /data/backup/swaps-$(date +%F).db"
+fly ssh sftp get /data/backup/swaps-$(date +%F).db -a <app>
+```
+
+Do this daily, before every deploy or volume change, and whenever `.maker.swaps` shows a swap in `mars_locked` or `btc_locked`. Fly also snapshots volumes daily (`fly volumes snapshots list <volume>`), but a snapshot lives in the same place as the machine; keep your own copies elsewhere.
 
 ### Configuration
 

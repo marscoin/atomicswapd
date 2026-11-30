@@ -20,6 +20,14 @@ def wallet_password(env=os.environ) -> Optional[str]:
     return env.get(PASSWORD_ENV) or None
 
 
+def _event_loop():
+    """Electrum's event loop, started once per process."""
+    try:
+        util.get_asyncio_loop()
+    except Exception:
+        util.create_and_start_event_loop()
+
+
 def electrum_config(cfg: Config) -> SimpleConfig:
     os.makedirs(os.path.join(cfg.electrum_dir, 'wallets'), exist_ok=True)
     options = {
@@ -42,12 +50,36 @@ def create_wallet(cfg: Config, password: str) -> dict:
         raise SystemExit(f'set {PASSWORD_ENV} first; the wallet file is encrypted with it')
     if os.path.exists(cfg.wallet_path):
         raise SystemExit(f'a wallet already exists at {cfg.wallet_path}')
-    util.create_and_start_event_loop()
+    _event_loop()
     config = electrum_config(cfg)
     result = create_new_wallet(path=cfg.wallet_path, config=config, password=password,
                                encrypt_file=True, seed_type='segwit')
     _match_data_dir_owner(cfg)
     return {'seed': result['seed'], 'address': result['wallet'].get_receiving_address()}
+
+
+def restore_wallet(cfg: Config, password: str, seed_file: str) -> dict:
+    """Restore the hot wallet from a seed read from ``seed_file``.
+
+    With the swap database in place, the restored maker finishes or refunds
+    every swap in progress: swap keys are derived from this seed. The seed
+    is read from a file only, never from the command line or a terminal.
+    """
+    from electrum_mars import keystore
+    from electrum_mars.wallet import restore_wallet_from_text
+    if not password:
+        raise SystemExit(f'set {PASSWORD_ENV} first; the wallet file is encrypted with it')
+    if os.path.exists(cfg.wallet_path):
+        raise SystemExit(f'a wallet already exists at {cfg.wallet_path}')
+    with open(seed_file) as f:
+        seed = ' '.join(f.read().split())
+    if not keystore.is_seed(seed):
+        raise SystemExit(f'{seed_file} does not hold an Electrum seed')
+    _event_loop()
+    result = restore_wallet_from_text(seed, path=cfg.wallet_path, config=electrum_config(cfg),
+                                      password=password, encrypt_file=True)
+    _match_data_dir_owner(cfg)
+    return {'address': result['wallet'].get_receiving_address()}
 
 
 def _match_data_dir_owner(cfg: Config):
