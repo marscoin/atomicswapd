@@ -41,7 +41,7 @@ from typing import Callable, List, Optional, Tuple
 
 from electrum_mars import bitcoin, ecc
 from electrum_mars.atomic_swap_htlc import (
-    MARS_MAKER_TIMELOCK_BLOCKS, btc_address_to_scriptpubkey, create_funding_tx, create_refund_tx)
+    btc_address_to_scriptpubkey, create_funding_tx, create_refund_tx)
 from electrum_mars.bip32 import BIP32Node
 from electrum_mars.btc_monitor import BtcMonitor
 from electrum_mars.crypto import hash_160, sha256
@@ -370,7 +370,7 @@ class MakerSwapEngine(SwapEngine):
             mars_amount_sat=mars_amount_sat, btc_amount_sat=btc_amount_sat,
             rate=btc_amount_sat / mars_amount_sat if mars_amount_sat else 0,
             payment_hash160=payment_hash.hex(), my_pubkey=pubkey.hex(),
-            mars_locktime=height + MARS_MAKER_TIMELOCK_BLOCKS,
+            mars_locktime=height + policy.MARS_MAKER_TIMELOCK_BLOCKS,   # as the engine locks
             btc_receive_address=btc_receive_address, created_at=time.time())
         # The derivation record first: a swap row never exists without it.
         self.extras.update(swap_id, key={'v': 1, 'index': index, 'height': height})
